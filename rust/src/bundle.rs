@@ -13,6 +13,26 @@ use std::rc::Rc;
 
 use crate::zip::json_escape;
 
+/// Escape untuk literal JS berkutip tunggal (path modul/aset bisa
+/// mengandung apostrof, mis. src/kit's.ts; json_escape saja tidak
+/// cukup karena kutip tunggal tidak di-escape di JSON).
+fn sq_escape(s: &str) -> String {
+    json_escape(s).replace('\'', "\\'")
+}
+
+/// Akses member: .nama bila identifier valid, ['a-b'] bila nama
+/// ekspor string (import {'a-b' as v}).
+fn member_expr(base: &str, name: &str) -> String {
+    let valid = !name.is_empty()
+        && name.chars().next().map(is_ident_start).unwrap_or(false)
+        && name.chars().all(is_ident_part);
+    if valid {
+        format!("{base}.{name}")
+    } else {
+        format!("{base}['{}']", sq_escape(name))
+    }
+}
+
 // ---------------------------------------------------------------------
 // Runtime shim (remotion + react minimal, deterministik per frame)
 // ---------------------------------------------------------------------
@@ -1705,7 +1725,12 @@ fn parse_named_imports(sc: &mut Scanner, named: &mut Vec<(String, String)>) {
                     else { sc.read_ident(); }
                     sc.skip_ws_comments();
                     if sc.starts_with("as") {
-                        sc.pos += 2; sc.skip_ws_comments(); sc.read_ident();
+                        sc.pos += 2; sc.skip_ws_comments();
+                        if matches!(sc.peek(), Some('"') | Some('\'')) {
+                            sc.read_string();
+                        } else {
+                            sc.read_ident();
+                        }
                     }
                     continue;
                 }
@@ -1722,7 +1747,12 @@ fn parse_named_imports(sc: &mut Scanner, named: &mut Vec<(String, String)>) {
             && !sc.peek_at(2).map(is_ident_part).unwrap_or(false) {
             sc.pos += 2;
             sc.skip_ws_comments();
-            sc.read_ident()
+            // Nama ekspor string: export {v as 'a-b'}
+            if matches!(sc.peek(), Some('"') | Some('\'')) {
+                sc.read_string()
+            } else {
+                sc.read_ident()
+            }
         } else {
             first.clone()
         };
@@ -2340,7 +2370,7 @@ fn transform_module(
                             } else {
                                 for (first, exported) in named {
                                     export_assigns.push(format!(
-                                        "Object.defineProperty(exports,'{exported}',{{enumerable:true,get:()=>{first}}});"));
+                                        "Object.defineProperty(exports,'{}',{{enumerable:true,get:()=>{first}}});", sq_escape(&exported)));
                                 }
                             }
                             prev_sig = Some(';');
@@ -2365,7 +2395,23 @@ fn transform_module(
                 if sc.peek().map(is_ident_start).unwrap_or(false) {
                     let _ = sc.read_ident();
                     sc.skip_ws_comments();
-                    if matches!(sc.peek(), Some('=') | Some('{') | Some('<')) {
+                    // interface B extends A, C { ... } juga deklarasi
+                    let extends = {
+                        let save2 = sc.pos;
+                        let w = if sc.peek().map(is_ident_start).unwrap_or(false) {
+                            sc.read_ident()
+                        } else {
+                            String::new()
+                        };
+                        let ok = ident == "interface" && w == "extends";
+                        if !ok {
+                            sc.pos = save2;
+                        }
+                        ok
+                    };
+                    if extends
+                        || matches!(sc.peek(), Some('=') | Some('{') | Some('<'))
+                    {
                         skip_type_decl(&mut sc);
                         prev_sig = Some(';');
                         continue;
@@ -2392,9 +2438,9 @@ fn transform_module(
         let id = resolve(spec)?;
         let var = format!("__m{}", mod_counter);
         mod_counter += 1;
-        prelude.push_str(&format!("const {var}=__require('{}');\n", json_escape(&id)));
+        prelude.push_str(&format!("const {var}=__require('{}');\n", sq_escape(&id)));
         for (imported, local) in named {
-            import_map.insert(local.clone(), format!("{var}.{imported}"));
+            import_map.insert(local.clone(), member_expr(&var, imported));
         }
         if let Some(d) = default_local {
             import_map.insert(d.clone(), format!("{var}.default"));
@@ -2409,7 +2455,7 @@ fn transform_module(
         let id = resolve(spec)?;
         let var = format!("__m{}", mod_counter);
         mod_counter += 1;
-        prelude.push_str(&format!("const {var}=__require('{}');\n", json_escape(&id)));
+        prelude.push_str(&format!("const {var}=__require('{}');\n", sq_escape(&id)));
         if mode == "*" {
             prelude.push_str(&format!(
                 "Object.keys({var}).forEach(function(k){{if(k!=='default'&&!(k in exports))Object.defineProperty(exports,k,{{enumerable:true,get:function(){{return {var}[k];}}}});}});\n"));
@@ -2420,7 +2466,7 @@ fn transform_module(
             for pair in mode.split(',') {
                 if let Some((a, b)) = pair.split_once(" as ") {
                     prelude.push_str(&format!(
-                        "Object.defineProperty(exports,'{b}',{{enumerable:true,get:()=>{var}.{a}}});\n"));
+                        "Object.defineProperty(exports,'{}',{{enumerable:true,get:()=>{}}});\n", sq_escape(b), member_expr(&var, a)));
                 }
             }
         }
@@ -2429,7 +2475,15 @@ fn transform_module(
     body.push_str(&prelude);
     // Getter export di-hoist sebelum badan modul: circular import yang
     // mengakses fungsi/const setelah inisialisasi tetap jalan.
+    // Duplikat persis (overload export: signature + implementasi
+    // sama-sama tercatat) harus dibuang: defineProperty kedua untuk
+    // properti non-configurable yang sama melempar TypeError.
+    let mut seen_assigns: Vec<&String> = Vec::new();
     for a in &export_assigns {
+        if seen_assigns.contains(&a) {
+            continue;
+        }
+        seen_assigns.push(a);
         body.push_str(a);
         body.push('\n');
     }
@@ -3218,7 +3272,10 @@ fn transform_into_inner(
             '(' => {
                 // Mungkin daftar parameter: cek apakah diikuti => atau {
                 // dan mengandung anotasi ':' tingkat atas -> strip anotasi.
-                if let Some((params, param_props)) = try_strip_params(sc, is_tsx, import_map, &prev_ident, prev_sig)? {
+                if let Some((params, param_props)) = try_strip_params(
+                    sc, is_tsx, import_map, resolve,
+                    await_allowed_now(&brace_is_fn, &brace_is_async_fn, &arrow_scopes, async_ctx),
+                    &prev_ident, prev_sig)? {
                     if prev_ident == "constructor" && !class_extends {
                         pending_param_props = param_props;
                     }
@@ -3270,7 +3327,7 @@ fn transform_into_inner(
                 if sc.peek().map(is_ident_start).unwrap_or(false)
                     || matches!(sc.peek(), Some('{') | Some('[') | Some('('))
                 {
-                    skip_type_expr(sc);
+                    skip_return_type_expr(sc);
                     sc.skip_ws_comments();
                     if sc.peek() == Some('{') || sc.starts_with("=>") {
                         prev_sig = Some(')');
@@ -3367,6 +3424,97 @@ fn transform_into_inner(
             }
             _ if is_ident_start(c) => {
                 let ident = sc.read_ident();
+                // Signature overload fungsi TS di posisi statement:
+                // [async] function[*] nama<T>(...): Type; -> buang
+                // utuh (implementasinya menyusul). Tanpa ini sisa
+                // `function g(x):string;` SyntaxError di JS.
+                if (ident == "function" || ident == "async")
+                    && !matches!(prev_sig,
+                        Some('=') | Some(':') | Some(',') | Some('?')
+                        | Some('(') | Some('[') | Some('!') | Some('&')
+                        | Some('|') | Some('+') | Some('-') | Some('*')
+                        | Some('/') | Some('%') | Some('<') | Some('>')
+                        | Some('^') | Some('~') | Some('.'))
+                    && !matches!(prev_ident.as_str(),
+                        "return" | "typeof" | "case" | "in" | "of" | "new"
+                        | "delete" | "void" | "instanceof" | "yield"
+                        | "await" | "else" | "do" | "throw")
+                {
+                    let mut look = Scanner { chars: sc.chars.clone(), pos: sc.pos };
+                    let mut is_overload = true;
+                    if ident == "async" {
+                        look.skip_ws_comments();
+                        if !look.peek().map(is_ident_start).unwrap_or(false)
+                            || look.read_ident() != "function"
+                        {
+                            is_overload = false;
+                        }
+                    }
+                    if is_overload {
+                        look.skip_ws_comments();
+                        if look.peek() == Some('*') {
+                            look.bump();
+                            look.skip_ws_comments();
+                        }
+                        // Nama wajib (function expression anonim bukan overload)
+                        if !look.peek().map(is_ident_start).unwrap_or(false)
+                            || look.read_ident().is_empty()
+                        {
+                            is_overload = false;
+                        }
+                    }
+                    if is_overload {
+                        look.skip_ws_comments();
+                        if look.peek() == Some('<')
+                            && !skip_balanced_angle(&mut look)
+                        {
+                            is_overload = false;
+                        }
+                        look.skip_ws_comments();
+                        if look.peek() != Some('(') {
+                            is_overload = false;
+                        } else {
+                            let mut depth = 0i32;
+                            while let Some(ch) = look.bump() {
+                                match ch {
+                                    '(' | '[' | '{' => depth += 1,
+                                    ')' | ']' | '}' => {
+                                        depth -= 1;
+                                        if depth == 0 { break; }
+                                    }
+                                    '"' | '\'' | '`' => {
+                                        look.pos -= 1;
+                                        copy_string_like(&mut look);
+                                    }
+                                    '/' if matches!(look.peek(),
+                                        Some('/') | Some('*')) =>
+                                    {
+                                        look.pos -= 1;
+                                        look.skip_ws_comments();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if depth != 0 {
+                                is_overload = false;
+                            }
+                        }
+                    }
+                    if is_overload {
+                        look.skip_ws_comments();
+                        if look.peek() == Some(':') {
+                            look.bump();
+                            skip_return_type_expr(&mut look);
+                            look.skip_ws_comments();
+                        }
+                        if look.peek() == Some(';') {
+                            sc.pos = look.pos + 1;
+                            prev_sig = Some(';');
+                            prev_ident.clear();
+                            continue;
+                        }
+                    }
+                }
                 // dynamic import('...') / import.meta
                 if ident == "import" && prev_sig != Some('.') {
                     let save = sc.pos;
@@ -3400,7 +3548,7 @@ fn transform_into_inner(
                             };
                         if let Some(spec) = literal {
                             let id = resolve(&spec)?;
-                            out.push_str(&format!("__dynImport('{}')", json_escape(&id)));
+                            out.push_str(&format!("__dynImport('{}')", sq_escape(&id)));
                             sc.skip_ws_comments();
                             let mut depth = 1i32;
                             while depth > 0 {
@@ -3720,8 +3868,19 @@ fn transform_into_inner(
                     let save = sc.pos;
                     if skip_balanced_angle(sc) {
                         sc.skip_ws_comments();
-                        let after_ok = sc.peek() == Some('(')
-                            || sc.peek() == Some('{')
+                        // Instantiation expression id<T>; / id<T>) /
+                        // id<T>, / id<T> ? .. : .. : terminator ini
+                        // tidak bisa jadi awal RHS perbandingan
+                        // a<b>..., jadi aman dibedakan dari a<b>c /
+                        // a<b>+c (setelah '>' ident/operator uner).
+                        let after_ok = matches!(sc.peek(),
+                                Some('(') | Some('{') | Some(';') | Some(')')
+                                | Some(',') | Some(']') | Some('}')
+                                | Some(':') | Some('?'))
+                            // id<T>.bind, tapi bukan a<b>.5
+                            || (sc.peek() == Some('.')
+                                && sc.peek_at(1)
+                                    .map(is_ident_start).unwrap_or(false))
                             || {
                                 let save2 = sc.pos;
                                 let w = if sc.peek().map(is_ident_start).unwrap_or(false) {
@@ -3787,7 +3946,7 @@ fn transform_into_inner(
                         sc.skip_ws_comments();
                         if sc.peek() == Some(':') {
                             sc.bump();
-                            skip_type_expr(sc);
+                            skip_return_type_expr(sc);
                             sc.skip_ws_comments();
                         }
                         if sc.peek() == Some(';') {
@@ -3866,7 +4025,7 @@ fn transform_into_inner(
                         look.skip_ws_comments();
                         if look.peek() == Some(':') {
                             look.bump();
-                            skip_type_expr(&mut look);
+                            skip_return_type_expr(&mut look);
                             look.skip_ws_comments();
                         }
                         if look.starts_with("=>") {
@@ -4033,7 +4192,7 @@ fn generic_arrow_ahead(sc: &Scanner) -> bool {
     tmp.skip_ws_comments();
     if tmp.peek() == Some(':') {
         tmp.bump();
-        skip_type_expr(&mut tmp);
+        skip_return_type_expr(&mut tmp);
         tmp.skip_ws_comments();
     }
     tmp.starts_with("=>")
@@ -4236,17 +4395,65 @@ fn skip_type_expr(sc: &mut Scanner) {
     }
 }
 
+/// Lewati tipe return, termasuk type predicate/assertion TS:
+/// `x is string`, `asserts x`, `asserts x is string`. Tanpa ini
+/// skip_type_expr berhenti di `x`/`asserts` dan sisa `is string`
+/// bocor ke JS (SyntaxError).
+fn skip_return_type_expr(sc: &mut Scanner) {
+    sc.skip_ws_comments();
+    let save = sc.pos;
+    if sc.peek().map(is_ident_start).unwrap_or(false) {
+        let w = sc.read_ident();
+        if w == "asserts" {
+            sc.skip_ws_comments();
+            // asserts <param> [is <type>]
+            if sc.peek().map(is_ident_start).unwrap_or(false) {
+                let _ = sc.read_ident();
+                sc.skip_ws_comments();
+                let save2 = sc.pos;
+                if sc.peek().map(is_ident_start).unwrap_or(false)
+                    && sc.read_ident() == "is"
+                {
+                    skip_type_expr(sc);
+                } else {
+                    sc.pos = save2;
+                }
+                return;
+            }
+            sc.pos = save;
+        } else {
+            // <param> is <type> ?
+            let after_name = sc.pos;
+            sc.skip_ws_comments();
+            if sc.peek().map(is_ident_start).unwrap_or(false)
+                && sc.read_ident() == "is"
+            {
+                skip_type_expr(sc);
+                return;
+            }
+            sc.pos = after_name;
+            // Bukan predicate: tipe biasa yang diawali ident ini
+            // (mis. Promise<string>, Foo[] | null). skip_type_expr
+            // dari awal agar postfix/union ikut terlewati.
+            sc.pos = save;
+        }
+    }
+    skip_type_expr(sc);
+}
+
 /// Bila '(' ini daftar parameter beranotasi, kembalikan versi bersihnya.
 fn try_strip_params(
     sc: &mut Scanner,
     is_tsx: bool,
     import_map: &HashMap<String, String>,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+    async_ctx: bool,
     prev_ident: &str,
     prev_sig: Option<char>,
 ) -> Result<Option<(String, Vec<String>)>, String> {
-    let _ = is_tsx;
-    // if/while/for/switch/catch/with (...) { bukan parameter
-    if matches!(prev_ident, "if" | "while" | "for" | "switch" | "catch" | "with") {
+    // if/while/for/switch/with (...) { bukan parameter. catch (...)
+    // justru binding: catch (e: any) { anotasi harus dibuang.
+    if matches!(prev_ident, "if" | "while" | "for" | "switch" | "with") {
         return Ok(None);
     }
     // Kurung ekspresi (ternary dsb), bukan parameter: two?(a:b:c):d
@@ -4371,10 +4578,81 @@ fn try_strip_params(
                 seen_equals = false; at_segment_start = true;
                 prev_sig2 = Some(','); prev_id2.clear();
             }
-            '=' if d == 0 && psc.peek_at(1) != Some('>') => {
-                seen_equals = true;
+            '=' if psc.peek_at(1) != Some('>')
+                && (d == 0 || !seen_equals) =>
+            {
+                // Default value (segmen d==0 atau pola destruktur
+                // d>0): tangkap utuh lalu transform rekursif. Dulu
+                // disalin mentah, jadi anotasi di dalamnya bocor
+                // bila parameter luar juga beranotasi, mis.
+                // (x:number, y=(z:number)=>z) / y={a:1} as T /
+                // y=import('./lazy') / y=<div>a,b</div>.
+                if d == 0 { seen_equals = true; }
                 out.push(c); psc.bump();
-                prev_sig2 = Some('='); prev_id2.clear(); at_segment_start = false;
+                let raw_start = psc.pos;
+                let mut dd = 0i32;
+                let mut psig: Option<char> = Some('=');
+                let mut pid = String::new();
+                while let Some(ch) = psc.peek() {
+                    match ch {
+                        '"' | '\'' | '`' => {
+                            copy_string_like(&mut psc);
+                            psig = Some(ch); pid.clear();
+                        }
+                        '/' if matches!(psc.peek_at(1), Some('/') | Some('*')) => {
+                            psc.skip_ws_comments();
+                        }
+                        '/' if regex_allowed(psig, &pid)
+                            && psc.peek_at(1)
+                                .map(|c| c != '/' && c != '*')
+                                .unwrap_or(false) =>
+                        {
+                            copy_regex(&mut psc);
+                            psig = Some('/'); pid.clear();
+                        }
+                        '<' if is_tsx && jsx_allowed(psig, &pid)
+                            && (psc.peek_at(1)
+                                    .map(is_ident_start).unwrap_or(false)
+                                || psc.peek_at(1) == Some('>'))
+                            && !generic_arrow_ahead(&psc) =>
+                        {
+                            if skip_jsx_raw(&mut psc, 0) {
+                                psig = Some(')'); pid.clear();
+                            } else {
+                                psc.bump(); psig = Some('<'); pid.clear();
+                            }
+                        }
+                        '(' | '[' | '{' => {
+                            dd += 1; psc.bump();
+                            psig = Some(ch); pid.clear();
+                        }
+                        ')' | ']' | '}' => {
+                            if dd == 0 { break; }
+                            dd -= 1; psc.bump();
+                            psig = Some(ch); pid.clear();
+                        }
+                        ',' if dd == 0 => break,
+                        _ if is_ident_start(ch) => {
+                            pid = psc.read_ident();
+                            psig = pid.chars().last();
+                        }
+                        _ => {
+                            psc.bump();
+                            if !ch.is_whitespace() {
+                                psig = Some(ch);
+                                if ch != '.' { pid.clear(); }
+                            }
+                        }
+                    }
+                }
+                let raw: String = psc.chars[raw_start..psc.pos].iter().collect();
+                let mut dsc = Scanner::new(&raw);
+                let mut transformed = String::new();
+                transform_into(&mut dsc, is_tsx, import_map, resolve,
+                    &mut transformed, false, false, async_ctx)?;
+                out.push_str(&transformed);
+                prev_sig2 = Some(')'); prev_id2.clear();
+                at_segment_start = false;
             }
             '?' if d == 0 && !seen_equals => {
                 // optional parameter x?: T -> buang ? (anotasi menyusul)
@@ -4396,6 +4674,26 @@ fn try_strip_params(
             }
             _ if is_ident_start(c) => {
                 let ident = psc.read_ident();
+                // Parameter `this: Type` TS: buang utuh (nama +
+                // anotasi + koma pemisah); `this` bukan parameter JS.
+                if ident == "this" && at_segment_start && d == 0 && !seen_equals {
+                    psc.skip_ws_comments();
+                    if psc.peek() == Some(':') {
+                        psc.bump();
+                        skip_type_expr(&mut psc);
+                        psc.skip_ws_comments();
+                    }
+                    if psc.peek() == Some(',') {
+                        psc.bump();
+                        seen_equals = false;
+                        at_segment_start = true;
+                        prev_sig2 = Some(','); prev_id2.clear();
+                    } else {
+                        prev_sig2 = Some(')'); prev_id2.clear();
+                        at_segment_start = false;
+                    }
+                    continue;
+                }
                 // modifier parameter-property di awal segmen
                 if at_segment_start && d == 0
                     && matches!(ident.as_str(),
@@ -4798,6 +5096,7 @@ fn is_asset_spec(spec: &str) -> bool {
     let lower = spec.to_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico",
      ".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".aac", ".ogg",
+     ".flac",
      ".woff", ".woff2", ".ttf", ".otf", ".eot"]
         .iter().any(|e| lower.ends_with(e))
 }
@@ -4837,7 +5136,7 @@ fn stub_module_body(path: &str, src: &str) -> Option<String> {
         // diambil dari __assets; __assetValue melempar error jelas
         // bila file tidak tersedia/ambigu.
         let lower = name.to_lowercase();
-        let is_av = [".mp3", ".wav", ".m4a", ".aac", ".ogg",
+        let is_av = [".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac",
                      ".mp4", ".webm", ".mov"]
             .iter().any(|e| lower.ends_with(e));
         if is_av && name.starts_with("public/") {
@@ -4846,12 +5145,12 @@ fn stub_module_body(path: &str, src: &str) -> Option<String> {
             return Some(format!(
                 "module.exports.default='{0}';\
                  module.exports.ReactComponent=function(p){{return __h('img',Object.assign({{src:module.exports.default}},p),[]);}};",
-                json_escape(name)));
+                sq_escape(name)));
         }
         return Some(format!(
             "module.exports.default=__assetValue('{0}');\
              module.exports.ReactComponent=function(p){{return __h('img',Object.assign({{src:module.exports.default}},p),[]);}};",
-            json_escape(name)));
+            sq_escape(name)));
     }
     if path.starts_with("css:") || is_css_spec(path) {
         // CSS tidak diterapkan (overlay painter subset); classnames
@@ -4888,6 +5187,21 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
         .cloned()
         .ok_or("src/index.ts(x) tidak ditemukan di ZIP; ini bukan proyek Remotion?")?;
 
+    // Alias @/~/ = src/ dari akar proyek. Akar diturunkan dari
+    // entry, bukan diasumsikan di root manifest: manifest nested
+    // (proyek/src/index.ts) aliasnya proyek/src/, manifest root
+    // tetap src/ persis seperti sebelumnya.
+    let alias_from = if let Some(idx) = entry.rfind("/src/index.") {
+        format!("{}src/index.ts", &entry[..idx + 1])
+    } else if entry.starts_with("src/index.") {
+        "src/index.ts".to_string()
+    } else {
+        match entry.rfind('/') {
+            Some(i) => format!("{}/src/index.ts", &entry[..i]),
+            None => "src/index.ts".to_string(),
+        }
+    };
+
     let needs_three = std::cell::Cell::new(false);
     let mut order: Vec<String> = Vec::new();
     let mut bodies: HashMap<String, String> = HashMap::new();
@@ -4921,8 +5235,8 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
             if spec.starts_with('.') || spec.starts_with("@/") || spec.starts_with("~/") {
                 let (local_spec, from_path) = if let Some(rest) = spec.strip_prefix("@/")
                     .or_else(|| spec.strip_prefix("~/")) {
-                    // alias @/ = src/ dari akar proyek
-                    (format!("./{rest}"), "src/index.ts".to_string())
+                    // alias @/ = src/ dari akar proyek (lihat alias_from)
+                    (format!("./{rest}"), alias_from.clone())
                 } else {
                     (spec.to_string(), path.clone())
                 };
@@ -5006,13 +5320,13 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
     for path in &order {
         out.push_str(&format!(
             "__modules['{}']=function(module,exports,__require){{\n{}\n}};\n",
-            json_escape(path),
+            sq_escape(path),
             bodies[path]
         ));
     }
     out.push_str(&format!(
         "try{{__require('{}');}}catch(e){{window.__bundleError=__errText(e);}}\n",
-        json_escape(&entry)));
+        sq_escape(&entry)));
     Ok(out)
 }
 
@@ -5642,6 +5956,150 @@ mod tests {
         }
         src.push(';');
         assert!(transform_code(&src, true, &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn predicate_asserts_this_catch_interface_extends() {
+        // Audit 0.1.6+: return type predicate/asserts, parameter
+        // `this:`, catch bertipe, dan interface extends dulu bocor
+        // ke JS (SyntaxError, __getConfig tidak pernah terdaftar).
+        let js = transform_code(
+            "function isStr(x:unknown): x is string{return typeof x==='string';}\
+             const isNum=(x:unknown): x is number=>typeof x==='number';\
+             function assertStr(x:unknown): asserts x is string{if(typeof x!=='string')throw new Error('no');}\
+             function assert(c:unknown): asserts c{if(!c)throw new Error('x');}\
+             function f(this:{n:number},x:number){return this.n+x;}\
+             class K{n=1;get(this:K){return this.n;}\
+             isStr(x:unknown): x is string{return typeof x==='string';}}\
+             let r=0;try{throw new Error('x');}catch(e:any){r=1;}\
+             try{throw 1;}catch(e:unknown){r=2;}",
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+        for bad in ["is string", "is number", "asserts",
+                    "function f(this", "get(this", "catch(e:"] {
+            assert!(!js.contains(bad), "{bad} bocor: {js}");
+        }
+        assert!(js.contains("function f(x)"), "{js}");
+        assert!(js.contains("get()"), "{js}");
+        assert!(js.contains("catch(e)"), "{js}");
+        // interface extends dibuang di pass modul (transform_module)
+        let m = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';interface A{x:number}interface B extends A{y:number}interface C extends A,B{z:number}const b:B={x:1,y:2};export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={b.x+b.y} fps={30} width={10} height={10}/>;" ),
+        ]);
+        let js = bundle_project(&m);
+        assert!(!js.starts_with("ERR:"), "{js}");
+        assert!(!js.contains("interface B"), "interface extends bocor: {js}");
+    }
+
+    #[test]
+    fn function_overloads_dropped_export_getter_once() {
+        // Signature overload (plain/export/async/generator) dibuang;
+        // getter export yang sama tidak boleh terdaftar dua kali
+        // (defineProperty non-configurable -> TypeError).
+        let m = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';import {g,ambil,gen} from './kit';export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={1} fps={30} width={10} height={10}/>;" ),
+            ("src/kit.ts", "export function g(x:string):string;\nexport function g(x:number):number;\nexport function g(x:any){return x;}\n\
+             export async function ambil(x:string):Promise<string>;\nexport async function ambil(x:any){return x;}\n\
+             export function* gen(x:string):Generator<string>;\nexport function* gen(x:any){yield x;}\n\
+             function lokal(x:string):string;function lokal(x:any){return x;}"),
+        ]);
+        let js = bundle_project(&m);
+        assert!(!js.starts_with("ERR:"), "{js}");
+        for bad in ["):string;", "):number;", "):Promise<string>;",
+                    "):Generator<string>;"] {
+            assert!(!js.contains(bad), "signature {bad} bocor: {js}");
+        }
+        for name in ["g", "ambil", "gen"] {
+            assert_eq!(
+                js.matches(&format!(
+                    "Object.defineProperty(exports,'{name}'")).count(),
+                1, "getter {name} duplikat: {js}");
+        }
+        assert!(js.contains("function lokal(x){return x;}"), "{js}");
+    }
+
+    #[test]
+    fn default_value_transformed_when_outer_param_typed() {
+        // Default value dulu disalin mentah bila parameter luar
+        // beranotasi: anotasi/as/JSX-koma/dynamic-import di default
+        // bocor. Sekarang default ditransform rekursif.
+        let js = transform_code(
+            "const a=(x:number,y=(z:number):number=>z*2)=>x+y(3);\
+             const b=(x:number,y={a:1} as {a:number})=>x+y.a;\
+             const c=(x:number,y=[1,2] as const)=>x+y[1];\
+             const d=(x:number,y=<div>a,b</div>)=>x+y.children.join('');\
+             const e=(x:number,y=`v=${((z:number)=>z*2)(3)}`)=>x+y;\
+             function f({a=(z:number)=>z}: {a?:(z:number)=>number}){return a(1);}",
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+        for bad in ["z:number", "as {", "as const"] {
+            assert!(!js.contains(bad), "{bad} bocor: {js}");
+        }
+        assert!(js.contains("__h('div',{},['a,b'])"), "{js}");
+
+        let m = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';const f=(x:number,y=import('./lazy'))=>x;export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={1} fps={30} width={10} height={10}/>;" ),
+            ("src/lazy.ts", "export const v=1;"),
+        ]);
+        let js = bundle_project(&m);
+        assert!(!js.starts_with("ERR:"), "{js}");
+        assert!(js.contains("__dynImport('src/lazy.ts')"), "{js}");
+        assert!(!js.contains("import('./lazy')"), "import mentah bocor: {js}");
+    }
+
+    #[test]
+    fn string_named_quote_path_flac_alias_nested() {
+        // Nama ekspor string, path berapostrof, aset .flac (native
+        // meng-embed .flac ke __assets), dan alias @/ pada manifest
+        // nested (proyek/src/...) dulu masing-masing gagal bundle/
+        // runtime.
+        let m = manifest(&[
+            ("proyek/src/index.ts", "import {registerRoot} from 'remotion';import {Root} from '@/Root';registerRoot(Root);"),
+            ("proyek/src/Root.tsx", "import {Composition} from 'remotion';import {'a-b' as v} from './kit';import {w} from \"./kit's\";import suara from './suara.flac';import pub from '../public/suara.flac';const pakai=[v,w,suara,pub];export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={1} fps={30} width={10} height={10}/>;" ),
+            ("proyek/src/kit.ts", "const v=2;export {v as 'a-b'};"),
+            ("proyek/src/kit's.ts", "export const w=3;"),
+        ]);
+        let js = bundle_project(&m);
+        assert!(!js.starts_with("ERR:"), "{js}");
+        assert!(js.contains("['a-b']"), "akses string-named: {js}");
+        assert!(!js.contains(".a-b"), "akses .a-b bocor: {js}");
+        assert!(js.contains("__require('proyek/src/kit\\'s.ts')"), "{js}");
+        assert!(js.contains("__modules['proyek/src/kit\\'s.ts']"), "{js}");
+        assert!(js.contains("__assetValue('proyek/src/suara.flac')"), "{js}");
+        assert!(js.contains("__assetValue('proyek/public/suara.flac')"), "{js}");
+
+        // Audio public (manifest root, bentuk dari native): nilai
+        // path penuh (di-mux native), bukan __assets.
+        let m = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';import pub from '../public/suara.flac';const pakai=[v,w,suara,pub];export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={1} fps={30} width={10} height={10}/>;" ),
+        ]);
+        let js = bundle_project(&m);
+        assert!(!js.starts_with("ERR:"), "{js}");
+        assert!(js.contains("module.exports.default='public/suara.flac'"), "{js}");
+    }
+
+    #[test]
+    fn instantiation_expr_vs_comparison_chain() {
+        let js = transform_code(
+            "function id<T>(v:T):T{return v;}const f=id<number>;const g=[id<string>];\
+             const a=1,b=2,c=3;const r=[a<b>c,a<b>+c,a<b>.5];",
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(js.contains("const f=id;"), "{js}");
+        assert!(js.contains("const g=[id];"), "{js}");
+        assert!(js.contains("a<b>c"), "perbandingan rantai rusak: {js}");
+        assert!(js.contains("a<b>+c"), "perbandingan rantai rusak: {js}");
+        assert!(js.contains("a<b>.5"), "perbandingan .5 rusak: {js}");
     }
 
 }

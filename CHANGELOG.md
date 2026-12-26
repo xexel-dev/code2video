@@ -3,6 +3,23 @@
 All notable changes to Code2Video are recorded here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.6 beta] — 2026-12-27
+
+- Fix: Code-mode stage preview no longer blurry/glitchy — canvas at
+  full output resolution (max 1920 longest side), redraw only when
+  the frame changes, and frame label/ruler updates throttled to
+  ~10/s. iOS and Android.
+- Fix (iOS): result video player no longer resets on every UI
+  re-render (stable AVPlayer per result URL); preview/render web
+  process termination tracked separately so one webview dying no
+  longer cancels/poisons the other; Code preview reloads when
+  duration/fps/resolution changes instead of looping the old
+  parameters; render button no longer looks tappable while a
+  project is still loading; stale audio warning/status cleared,
+  partial mux file removed on audio-mux failure, empty/corrupt ZIP
+  entries rejected with a clear error, and timecode no longer shows
+  "00:60.0".
+
 ## [0.1.5 beta] — 2026-12-26
 
 - Fix: render + preview now wait for `delayRender`/`continueRender`

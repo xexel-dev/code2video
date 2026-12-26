@@ -44,6 +44,7 @@ enum L10n {
         var s = text
         let pairs: [(String, String)] = [
             ("Menyiapkan canvas…", "Preparing canvas…"),
+            ("Menyiapkan proyek…", "Preparing project…"),
             ("Menyelesaikan file…", "Finishing file…"),
             ("Menggabungkan audio…", "Merging audio…"),
             ("Selesai (tanpa audio)", "Done (no audio)"),

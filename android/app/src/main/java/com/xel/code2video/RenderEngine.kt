@@ -798,7 +798,12 @@ object RenderEngine {
         val cleaned = name.map { ch ->
             if (ch.isLetterOrDigit() || ch == '-' || ch == '_') ch else '-'
         }.joinToString("").trim('-')
-        return cleaned.ifEmpty { "proyek" }
+        // Nama proyek bisa sangat panjang (folder ZIP/display name):
+        // tanpa cap, nama file final melewati batas 255 byte
+        // filesystem, MediaMuxer gagal dibuat, dan audio hilang
+        // (fallback silent). 64 char maks 192 byte UTF-8 (BMP
+        // 3 byte/char), total nama file tetap < 255 byte.
+        return cleaned.take(64).trim('-').ifEmpty { "proyek" }
     }
 
     private suspend fun reportProgress(

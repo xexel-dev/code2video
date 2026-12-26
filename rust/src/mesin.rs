@@ -53,7 +53,12 @@ struct JsonParser {
 
 impl JsonParser {
     fn ws(&mut self) {
-        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+        // BOM (video.json dari editor Windows) dihitung whitespace,
+        // sama seperti JS yang menerima spec yang sama.
+        while self.pos < self.chars.len()
+            && (self.chars[self.pos].is_whitespace()
+                || self.chars[self.pos] == '\u{feff}')
+        {
             self.pos += 1;
         }
     }
@@ -513,6 +518,17 @@ mod tests {
         // Tanpa timeline & tanpa VO: error jelas, bukan default 10 dtk.
         assert!(config_json(r#"{"ukuran":[720,1280]}"#, 0.0).is_err());
         assert!(!SHIM_JS.contains("specEnd()||10"), "default 10dtk diam-diam");
+    }
+
+    #[test]
+    fn bom_spec_accepted() {
+        // video.json ber-BOM (editor Windows): JS menerima spec yang
+        // sama, parser Rust dulu menolaknya sebagai ukuran invalid.
+        let spec = "\u{feff}{\"ukuran\":[720,1280],\"fps\":30,\
+            \"subtitle\":[{\"mulai\":0,\"akhir\":5}]}";
+        assert_eq!(ukuran(spec), Some((720, 1280)));
+        let cfg = config_json(spec, 0.0).unwrap();
+        assert!(cfg.contains("\"durationInFrames\":150"), "{cfg}");
     }
 
 }

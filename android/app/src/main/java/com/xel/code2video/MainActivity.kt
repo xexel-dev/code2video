@@ -309,14 +309,19 @@ private fun codePreviewHtml(code: String): String {
         <script>(function(){
           var c=document.getElementById('c');
           if(!c||typeof renderFrame!=='function')return;
-          c.width=540;c.height=960;
+          // Canvas preview resolusi penuh output (1080x1920, maks 1920
+          // sisi terpanjang, sama iOS): 540x960 lama tampil burik di
+          // stage ~350dp layar retina.
+          c.width=1080;c.height=1920;
           var start=performance.now(),lastFrame=-1;
           function loop(now){
             if(!window.__c2vPaused){
-              var t=((now-start)/1000)%5;
-              var frame=Math.floor(t*30);
-              try{renderFrame(t,frame,30);}catch(e){}
+              var frame=Math.floor(((now-start)/1000)*30)%150;
+              // Gambar hanya saat frame berubah: rAF 60Hz menggambar
+              // ulang frame sama bikin kedip/ghost; t dari frame
+              // persis membuat loop mulus tanpa lompat.
               if(frame!==lastFrame){lastFrame=frame;
+                try{renderFrame(frame/30,frame,30);}catch(e){}
                 try{C2VFrame.frame(frame);}catch(e){}}
             } else { start=now-(lastFrame<0?0:lastFrame/30*1000); }
             requestAnimationFrame(loop);
@@ -443,6 +448,10 @@ private fun App() {
     var code by remember { mutableStateOf("") }
     var codeEngine by remember { mutableStateOf<WebEngine?>(null) }
     var codeFrame by remember { mutableIntStateOf(0) }
+    // Throttle label/ruler preview ~10x/detik (wrap loop selalu lolos):
+    // update state 30x/detik me-recompose seluruh layar + blur kaca,
+    // sumber ghost angka frame. Sama seperti iOS.
+    val frameThrottle = remember { object { var lastFrame = -1; var lastAt = 0L } }
     var previewToken by remember { mutableIntStateOf(0) }
     var scrubPending by remember { mutableIntStateOf(-1) }
     var scrubBusy by remember { mutableStateOf(false) }
@@ -453,9 +462,26 @@ private fun App() {
     LaunchedEffect(mode, previewToken, code.isEmpty()) {
         if (mode != 1 || code.isEmpty()) return@LaunchedEffect
         val e = codeEngine ?: WebEngine(ctx, hardwareLayer = renderMode != RenderMode.STANDARD)
-            .also { eng -> eng.addFrameBridge { f -> codeFrame = f }; codeEngine = eng }
+            .also { eng ->
+                eng.addFrameBridge { f ->
+                    val now = System.currentTimeMillis()
+                    if (f < frameThrottle.lastFrame || now - frameThrottle.lastAt >= 100) {
+                        frameThrottle.lastFrame = f
+                        frameThrottle.lastAt = now
+                        codeFrame = f
+                    }
+                }
+                codeEngine = eng
+            }
         try {
             RenderEngine.loadCodePreview(e, codePreviewHtml(code))
+            // Halaman baru mereset __c2vPaused; reload/ganti mode saat
+            // render berjalan tidak memicu ulang efek pause (key-nya
+            // tidak berubah), jadi pasang lagi di sini supaya loop
+            // preview tidak ikut membebani CPU/GPU selama render.
+            if (progress >= 0f) {
+                runCatching { RenderEngine.setPreviewPaused(e, true) }
+            }
         } catch (ex: Exception) {
             // Renderer mati/gagal muat: buang engine supaya muat
             // ulang berikutnya membuat WebView baru.
@@ -585,7 +611,7 @@ private fun App() {
                 }
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        "0.1.5 beta", color = Amber, fontFamily = FontFamily.Monospace,
+                        "0.1.6 beta", color = Amber, fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                         modifier = Modifier.clip(CircleShape).background(Amber.copy(alpha = 0.28f))
                             .border(1.dp, Amber.copy(alpha = 0.55f), CircleShape)
@@ -661,7 +687,10 @@ private fun App() {
                                                 scrubBusy = true
                                                 scope.launch {
                                                     var shown = -1
-                                                    while (scrubPending != shown) {
+                                                    // Impor memakai engine yang sama:
+                                                    // scrub tidak boleh eval preview
+                                                    // bersamaan dengan loadProject.
+                                                    while (scrubPending != shown && !importing) {
                                                         val target = scrubPending
                                                         runCatching { RenderEngine.previewFrame(engine!!, target) }
                                                         shown = target
@@ -672,7 +701,7 @@ private fun App() {
                                         },
                                         valueRange = 0f..maxOf(1, cfg.durationInFrames - 1).toFloat(),
                                         steps = maxOf(0, cfg.durationInFrames - 2),
-                                        enabled = progress < 0f,
+                                        enabled = progress < 0f && !importing,
                                         modifier = Modifier.weight(1f),
                                         colors = SliderDefaults.colors(
                                             thumbColor = Amber, activeTrackColor = Amber,
@@ -813,7 +842,7 @@ private fun App() {
                 }
             }
             Text(
-                "Code2Video 0.1.5 beta · by @xexvyl", color = Muted, fontSize = 12.sp,
+                "Code2Video 0.1.6 beta · by @xexvyl", color = Muted, fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
             )
         }

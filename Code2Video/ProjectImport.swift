@@ -54,6 +54,12 @@ enum ProjectImporter {
                 "ZIP terlalu besar (\(size / 1024 / 1024) MB, maks 512 MB); kecilkan proyek / kompres asetnya")
         }
         let data = try Data(contentsOf: url)
+        // ZIP 0 byte: jangan teruskan pointer yang bisa nil ke FFI
+        // Rust; error jelas saja.
+        guard !data.isEmpty else {
+            throw ProjectImportError.message(
+                "ZIP kosong (0 byte); file-nya belum terunduh/terpindah utuh?")
+        }
 
         let json: String = data.withUnsafeBytes { raw in
             let ptr = raw.bindMemory(to: UInt8.self).baseAddress
@@ -320,6 +326,13 @@ enum ProjectImporter {
                 "ZIP memakai kompresi \(methodName) yang belum didukung (\(entry.name)); buat ulang ZIP dengan deflate biasa")
         }
         if entry.size == 0 { return Data() }
+        // Entry deflate berukuran >0 tapi data terkompresi kosong =
+        // ZIP rusak; tanpa guard ini baseAddress! di bawah bisa
+        // force-unwrap pointer nil dari Data kosong.
+        guard !compressed.isEmpty else {
+            throw ProjectImportError.message(
+                "ZIP rusak: entry \(entry.name) tidak punya data terkompresi")
+        }
         var dst = Data(count: entry.size)
         let written: Int = dst.withUnsafeMutableBytes { dstRaw in
             compressed.withUnsafeBytes { srcRaw in

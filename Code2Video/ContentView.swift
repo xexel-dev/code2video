@@ -387,7 +387,7 @@ struct ContentView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
-                Text("0.1.5 beta")
+                Text("0.1.6 beta")
                     .font(.system(.caption2, design: .monospaced).weight(.medium))
                     .foregroundStyle(Theme.accent)
                     .padding(.horizontal, 8)
@@ -582,9 +582,12 @@ struct ContentView: View {
     }
 
     private func timecode(frame: Int, fps: Int) -> String {
-        let total = Double(frame) / Double(max(fps, 1))
-        let m = Int(total) / 60
-        let sec = total - Double(m * 60)
+        // Bulatkan ke sepersepuluh detik dulu: format langsung bikin
+        // frame 1799@30 tampil "00:60.0" (59,97 dtk terbulat ke 60,0
+        // tanpa naik menit).
+        let tenths = Int((Double(frame) / Double(max(fps, 1)) * 10).rounded())
+        let m = tenths / 600
+        let sec = Double(tenths % 600) / 10
         return String(format: "%02d:%04.1f", m, sec)
     }
 
@@ -705,6 +708,17 @@ struct ContentView: View {
                                    progress: projectEngine.progress) {
                         projectEngine.cancel()
                     }
+                } else if isLoadingProject || projectEngine.isLoading {
+                    // Config sudah terisi sebelum load selesai (fetchMix/
+                    // preview awal): tombol render di fase ini terlihat
+                    // aktif tapi tap-nya ditolak guard isBusy. Tampilkan
+                    // status memuat saja sampai benar-benar siap.
+                    Text(t("Memuat proyek…", "Loading project…"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .glassPanel(radius: 16)
                 } else if projectEngine.config != nil {
                     Button { startProjectRender() } label: {
                         HStack(spacing: 8) {
@@ -828,13 +842,23 @@ struct ContentView: View {
                 HStack {
                     Text("f \(previewFrame) / \(Int(duration) * fps)")
                         .font(.system(.caption, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(Theme.secondary)
                     Spacer()
                     Text("\(timecode(frame: previewFrame, fps: fps)) · loop \(Int(duration)) \(t("dtk", "s"))")
                         .font(.system(.caption, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(Theme.muted)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                // Latar pekat + tanpa animasi transisi angka: label frame
+                // yang berubah cepat di atas material blur menimbulkan
+                // ghost/angka bertumpuk.
+                .background(Color.black.opacity(0.55))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .contentTransition(.identity)
+                .transaction { $0.animation = nil }
             }
             .padding(12)
             .background(.ultraThinMaterial)
@@ -844,6 +868,10 @@ struct ContentView: View {
                 Rectangle().fill(Theme.topHighlight).frame(height: 1).padding(.horizontal, 20)
             }
         }
+        // Preview dimuat ulang = loop mulai dari frame 0; label/ruler
+        // jangan menampilkan frame loop sebelumnya sampai pesan
+        // frame pertama datang.
+        .onChange(of: previewToken) { _, _ in previewFrame = 0 }
     }
 
     private var editorSection: some View {
@@ -934,7 +962,15 @@ struct ContentView: View {
                         .font(.system(.footnote, design: .monospaced).weight(.semibold))
                         .foregroundStyle(Theme.accent)
                 }
-                Slider(value: $duration, in: 1...60, step: 1)
+                // Preview menanam durasi/fps/resolusi di HTML-nya:
+                // tanpa muat ulang, loop preview tetap parameter lama
+                // sementara label/statistik sudah parameter baru (dan
+                // canvas ter-stretch bila aspek resolusi berubah).
+                // Durasi dimuat ulang saat slider dilepas, bukan tiap
+                // langkah geser.
+                Slider(value: $duration, in: 1...60, step: 1) { editing in
+                    if !editing { previewToken += 1 }
+                }
                     .accessibilityLabel(t("Durasi", "Duration"))
                     .accessibilityValue(t("\(Int(duration)) detik", "\(Int(duration)) seconds"))
             }
@@ -978,6 +1014,8 @@ struct ContentView: View {
         .cardStyle()
         .disabled(engine.isRendering)
         .opacity(engine.isRendering ? 0.5 : 1)
+        .onChange(of: fps) { _, _ in previewToken += 1 }
+        .onChange(of: resolution) { _, _ in previewToken += 1 }
     }
 
     // MARK: - Proyek ZIP
@@ -1351,7 +1389,11 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             SectionLabel(title: t("Hasil", "Result"))
             stageBox(aspect: resultAspect) {
-                VideoPlayer(player: AVPlayer(url: url))
+                // Player stabil per URL (lihat ResultVideoView):
+                // AVPlayer(url:) di body dibuat ulang tiap re-render
+                // (label preview berubah ~10x/detik) dan memutar
+                // ulang video hasil dari awal terus-menerus.
+                ResultVideoView(url: url).id(url)
             } chip: {
                 EmptyView()
             }
@@ -1447,8 +1489,10 @@ struct ContentView: View {
     }
 
     private func previewHTML() -> String {
-        // Canvas preview diskalakan maks 540px sisi terpanjang, aspek sama dengan output.
-        let maxSide = 540.0
+        // Canvas preview resolusi penuh output (maks 1920 sisi terpanjang):
+        // kotak stage ~350pt di layar retina @3x butuh ~1050px, canvas
+        // 540px lama tampil burik. Aspek sama dengan output.
+        let maxSide = 1920.0
         let scale = maxSide / Double(max(resolution.width, resolution.height))
         let pw = Int(Double(resolution.width) * scale)
         let ph = Int(Double(resolution.height) * scale)
@@ -1460,12 +1504,15 @@ struct ContentView: View {
           c.width = \(pw); c.height = \(ph);
           var start = performance.now();
           var lastFrame = -1;
+          var total = Math.max(1, Math.round(\(duration) * \(fps)));
           function loop(now){
-            var t = ((now - start) / 1000) % \(duration);
-            var frame = Math.floor(t * \(fps));
-            try { renderFrame(t, frame, \(fps)); } catch(e) {}
+            var frame = Math.floor(((now - start) / 1000) * \(fps)) % total;
+            // Gambar hanya saat frame berubah: rAF 60Hz menggambar ulang
+            // frame yang sama bikin kedip/ghost, dan t dari frame persis
+            // (bukan jam dinding) membuat loop mulus tanpa lompat.
             if (frame !== lastFrame) {
               lastFrame = frame;
+              try { renderFrame(frame / \(fps), frame, \(fps)); } catch(e) {}
               try {
                 window.webkit.messageHandlers.frame.postMessage(frame);
               } catch(e) {}
@@ -1541,6 +1588,8 @@ struct PreviewWebView: UIViewRepresentable {
         var onFrame: (Int) -> Void
         weak var webView: WKWebView?
         private var lastHTML: String = ""
+        private var lastSentFrame = -1
+        private var lastSentAt = Date.distantPast
         private var terminateReloads = 0
         private var ruleListInstalled = false
 
@@ -1571,6 +1620,14 @@ struct PreviewWebView: UIViewRepresentable {
                                    didReceive message: WKScriptMessage) {
             guard message.name == "frame",
                   let frame = (message.body as? NSNumber)?.intValue else { return }
+            // Throttle update label/ruler ke ~10x/detik (wrap loop selalu
+            // lolos): update @State 30x/detik me-render ulang seluruh
+            // layar + material blur, sumber ghost angka frame.
+            let now = Date()
+            let wrapped = frame < lastSentFrame
+            guard wrapped || now.timeIntervalSince(lastSentAt) >= 0.1 else { return }
+            lastSentFrame = frame
+            lastSentAt = now
             DispatchQueue.main.async { [onFrame] in onFrame(frame) }
         }
 
@@ -1605,6 +1662,22 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+
+/// Pemutar video hasil: AVPlayer dibuat sekali per URL dan disimpan
+/// di @State, jadi re-render body (label preview, scrub, dsb.) tidak
+/// mengganti player dan me-reset putaran. URL baru = identitas baru
+/// (.id(url) di pemanggil) = player baru.
+private struct ResultVideoView: View {
+    @State private var player: AVPlayer
+
+    init(url: URL) {
+        _player = State(initialValue: AVPlayer(url: url))
+    }
+
+    var body: some View {
+        VideoPlayer(player: player)
+    }
+}
 
 /// Menampilkan WKWebView milik ProjectEngine apa adanya untuk scrub preview.
 struct ProjectPreviewWebView: UIViewRepresentable {

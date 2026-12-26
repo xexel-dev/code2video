@@ -43,7 +43,12 @@ final class ProjectEngine: ObservableObject {
     @Published var audioWarning: String?
 
     private var cancelRequested = false
-    private var webProcessTerminated = false
+    // Flag proses web dipisah per webview: preview dan render adalah
+    // WKWebView berbeda. Satu flag bersama bikin proses preview yang
+    // mati membatalkan render yang sehat, dan proses render yang mati
+    // meracuni scrub preview selamanya (sampai proyek dimuat ulang).
+    private var previewProcessTerminated = false
+    private var renderProcessTerminated = false
     private var webView: WKWebView?
     private var previewDelegate: LoadDelegate?
     private var renderDelegate: LoadDelegate?
@@ -55,8 +60,12 @@ final class ProjectEngine: ObservableObject {
     func cancel() { cancelRequested = true }
 
     /// Error abort yang sedang berlaku (proses web mati / batal).
+    /// Proses yang relevan tergantung fase: render memakai webview
+    /// render, load memakai webview preview.
     private func abortError() -> Error? {
-        if webProcessTerminated {
+        let terminated = isRendering ? renderProcessTerminated
+                                     : previewProcessTerminated
+        if terminated {
             return RenderError.jsError(
                 "proses web WKWebView berhenti (memori penuh?); coba lagi atau turunkan resolusi proyek")
         }
@@ -148,18 +157,21 @@ final class ProjectEngine: ObservableObject {
         }
         isLoading = true
         cancelRequested = false
-        webProcessTerminated = false
+        previewProcessTerminated = false
         defer { isLoading = false }
         c2vCleanupOldTmpFiles()
         self.project = project
         config = nil
+        // Peringatan audio proyek sebelumnya jangan ikut tampil di
+        // proyek yang baru dimuat ini.
+        audioWarning = nil
         let wv = await makeWebView(width: 1080, height: 1920)
         webView = wv
         do {
             previewDelegate = try await c2vLoadHTML(
                 Self.shellHTML(bundleJS: project.bundleJS, assets: project.assets),
                 in: wv, abort: abort,
-                onTerminate: { [weak self] in self?.webProcessTerminated = true })
+                onTerminate: { [weak self] in self?.previewProcessTerminated = true })
             try await waitReady(wv)
             let js = String(cString: c2v_project_config_js())
             let result = try await evaluate(wv, js, timeout: 15, label: "baca config komposisi")
@@ -248,7 +260,7 @@ final class ProjectEngine: ObservableObject {
             result = try await c2vEvaluateJS(
                 wv, js, timeout: 10, label: "preview frame \(frame)",
                 abort: { [weak self] in
-                    (self?.webProcessTerminated ?? false)
+                    (self?.previewProcessTerminated ?? false)
                         ? RenderError.jsError("proses web WKWebView berhenti (memori penuh?)")
                         : nil
                 })
@@ -271,7 +283,7 @@ final class ProjectEngine: ObservableObject {
         let deadline = Date().addingTimeInterval(30)
         var hadPending = false
         while true {
-            if webProcessTerminated {
+            if previewProcessTerminated {
                 throw RenderError.jsError(
                     "proses web WKWebView berhenti (memori penuh?)")
             }
@@ -287,7 +299,7 @@ final class ProjectEngine: ObservableObject {
                     "(typeof window.__pendingDelayCount==='function')?window.__pendingDelayCount():0",
                     timeout: 5, label: "cek delayRender preview frame \(frame)",
                     abort: { [weak self] in
-                        (self?.webProcessTerminated ?? false)
+                        (self?.previewProcessTerminated ?? false)
                             ? RenderError.jsError("proses web WKWebView berhenti (memori penuh?)")
                             : nil
                     })
@@ -388,8 +400,11 @@ final class ProjectEngine: ObservableObject {
         try cfg.validate()
         isRendering = true
         cancelRequested = false
-        webProcessTerminated = false
+        renderProcessTerminated = false
         progress = 0
+        // Jangan tampilkan status render sebelumnya ("Selesai") di
+        // progress 0% selama shell/fetchMix awal.
+        statusText = "Menyiapkan proyek…"
         audioWarning = nil
         // Layar jangan tidur di tengah render panjang.
         UIApplication.shared.isIdleTimerDisabled = true
@@ -405,7 +420,7 @@ final class ProjectEngine: ObservableObject {
         renderDelegate = try await c2vLoadHTML(
             Self.shellHTML(bundleJS: project.bundleJS, assets: project.assets),
             in: wv, abort: abort,
-            onTerminate: { [weak self] in self?.webProcessTerminated = true })
+            onTerminate: { [weak self] in self?.renderProcessTerminated = true })
         try await waitReady(wv)
         _ = try await evaluate(wv, String(cString: c2v_project_config_js()),
                                timeout: 15, label: "baca config komposisi")
@@ -562,11 +577,14 @@ final class ProjectEngine: ObservableObject {
         } catch {
             // Batal karena proses web mati juga bukan kegagalan mux
             // biasa: jangan kembalikan video separuh sebagai sukses.
-            if webProcessTerminated {
+            if renderProcessTerminated {
                 try? FileManager.default.removeItem(at: outURL)
                 try? FileManager.default.removeItem(at: finalURL)
                 throw error
             }
+            // File mux separuh jadi jangan tertinggal di tmp; yang
+            // dikembalikan hanya video tanpa suara (outURL).
+            try? FileManager.default.removeItem(at: finalURL)
             audioWarning = "Audio gagal di-mux (\(error.localizedDescription)); video tanpa suara."
             progress = 1
             statusText = "Selesai (tanpa audio)"
