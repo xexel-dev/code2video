@@ -3,6 +3,16 @@
 All notable changes to Code2Video are recorded here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.7 beta] — 2026-12-27
+
+- Fix: ZIP projects without `src/index.ts(x)` (e.g. balap-motor.zip)
+  are no longer rejected. Entry detection now also tries
+  `package.json` (`remotion.entry`/`main`/`module`/`exports`),
+  nested `index.ts(x)`, `src/Root.ts(x)`, and any file calling
+  `registerRoot(...)`; a `Root` export without `registerRoot` is
+  registered automatically. `src/index` keeps first priority, so
+  existing projects bundle identically. iOS and Android.
+
 ## [0.1.6 beta] — 2026-12-27
 
 - Fix: Code-mode stage preview no longer blurry/glitchy — canvas at

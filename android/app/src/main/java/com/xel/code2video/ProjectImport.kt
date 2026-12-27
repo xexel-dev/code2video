@@ -132,6 +132,7 @@ object ProjectImporter {
         ".ogg" to "audio/ogg", ".flac" to "audio/flac",
         ".mp4" to "video/mp4", ".webm" to "video/webm",
         ".mov" to "video/quicktime",
+        ".glb" to "model/gltf-binary", ".gltf" to "model/gltf+json",
     )
     // Audio/video public/ ditangani native (mux/placeholder), bukan
     // __assets: jangan embed data URI raksasa yang tak dipakai.
@@ -188,13 +189,51 @@ object ProjectImporter {
             }
             .sortedBy { it.name.length }
         val indexEntry = candidates.firstOrNull()
-            ?: return importMesin(context, displayName, entries, data, budget)
+        val prefix: String
+        if (indexEntry != null) {
+            val matched = indexNames.first { indexEntry.name.endsWith(it) }
+            prefix = indexEntry.name.dropLast(matched.length)
+        } else {
+            // Bukan src/index: format mesin dulu (persis lama),
+            // lalu entry lain diputuskan bundler Rust.
+            importMesin(context, displayName, entries, data, budget)
+                ?.let { return it }
+            val codeExts = listOf(".ts", ".tsx", ".js", ".jsx", ".mjs")
+            val entryNames = listOf("index.", "Root.", "main.", "entry.", "app.")
+            val fallback = entries.filter { entry ->
+                val name = entry.name
+                val base = name.substringAfterLast('/')
+                !name.contains("__MACOSX") &&
+                    !name.contains("node_modules/") &&
+                    (base == "package.json" ||
+                        (codeExts.any { name.endsWith(it) } &&
+                            (name.startsWith("src/") || name.contains("/src/") ||
+                                entryNames.any { base.startsWith(it) })))
+            }.minByOrNull { it.name.length }
                 ?: throw IllegalStateException(
-                    "src/index.ts(x) tidak ditemukan di ZIP, dan bukan format " +
+                    if (entries.any {
+                            it.name.endsWith(".py") ||
+                                it.name.endsWith("requirements.txt")
+                        }
+                    ) {
+                        "ZIP ini proyek Python (render.py), bukan Remotion/mesin — " +
+                            "Python tidak bisa jalan di HP. Render di komputer/Colab " +
+                            "sesuai BACA-DULU.txt, atau pakai versi Remotion-nya."
+                    } else {
+                    "entry proyek tidak ditemukan di ZIP (dicari src/index.ts(x), " +
+                        "package.json, index.ts(x), src/Root.ts(x)), dan bukan format " +
                         "mesin (video.json + scripts/mesin.js). Ini bukan proyek Remotion?"
+                    }
                 )
-        val matched = indexNames.first { indexEntry.name.endsWith(it) }
-        val prefix = indexEntry.name.dropLast(matched.length)
+            val srcAt = fallback.name.indexOf("/src/")
+            prefix = when {
+                srcAt >= 0 -> fallback.name.substring(0, srcAt + 1)
+                fallback.name.startsWith("src/") -> ""
+                fallback.name.contains('/') ->
+                    fallback.name.substring(0, fallback.name.lastIndexOf('/') + 1)
+                else -> ""
+            }
+        }
         val projectName = prefix.trimEnd('/').substringAfterLast('/')
             .ifEmpty { displayName.substringBeforeLast('.').ifEmpty { displayName } }
 
@@ -213,7 +252,6 @@ object ProjectImporter {
             }
             val lower = rel.lowercase()
             val isSource = sourceExts.any { lower.endsWith(it) } &&
-                !lower.endsWith("package.json") &&
                 !lower.endsWith("package-lock.json") &&
                 !lower.endsWith("tsconfig.json")
             val isAudio = rel.startsWith("public/") &&

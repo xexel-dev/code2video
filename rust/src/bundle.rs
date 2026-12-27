@@ -5162,19 +5162,154 @@ fn stub_module_body(path: &str, src: &str) -> Option<String> {
     None
 }
 
-/// Bundle manifest proyek jadi JS, atau "ERR:<pesan>".
-pub fn bundle_project(manifest_json: &str) -> String {
-    match bundle_inner(manifest_json) {
-        Ok(js) => js,
-        Err(e) => format!("ERR:{e}"),
-    }
+
+/// Ekstensi file kode yang bisa jadi entry proyek.
+fn is_code_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter().any(|e| lower.ends_with(e))
+        && !lower.ends_with(".d.ts")
 }
 
-fn bundle_inner(manifest_json: &str) -> Result<String, String> {
-    let files = parse_manifest(manifest_json)?;
-    // Entry: src/index.ts(x) di mana pun, atau index.ts(x)
-    let entry = files
-        .keys()
+/// Path yang tidak boleh jadi entry hasil pencarian luas
+/// (tier lama src/index tidak lewat sini agar identik).
+fn entry_excluded(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.contains("__macosx")
+        || lower.split('/').any(|seg| matches!(seg,
+            "node_modules" | ".git" | "dist" | "build" | "out"
+            | "coverage" | "__tests__" | ".next" | ".turbo"))
+        || lower.contains(".test.") || lower.contains(".spec.")
+}
+
+/// Isi file memanggil registerRoot(...)? (import saja tidak cukup)
+fn calls_register_root(src: &str) -> bool {
+    let mut rest = src;
+    while let Some(i) = rest.find("registerRoot") {
+        let after = rest[i + "registerRoot".len()..].trim_start();
+        if after.starts_with('(') {
+            return true;
+        }
+        rest = &rest[i + "registerRoot".len()..];
+    }
+    false
+}
+
+/// Urutan kandidat entry: paling dangkal dulu, lalu terpendek.
+fn entry_sort_key(path: &str) -> (usize, usize, String) {
+    (path.matches('/').count(), path.len(), path.to_string())
+}
+
+/// Ambil nilai string JSON untuk "key" pertama sesudah posisi `from`.
+fn json_string_value(src: &str, key: &str, from: usize) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let i = src[from..].find(&pat)? + from + pat.len();
+    let rest = src[i..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(match n { 'n' => '\n', 't' => '\t', _ => n });
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+/// Normalisasi path relatif (./ ../) terhadap folder `dir`.
+fn join_norm(dir: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() }
+        else { dir.split('/').collect() };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            _ => parts.push(seg),
+        }
+    }
+    parts.join("/")
+}
+
+/// Resolve kandidat entry dari package.json ke file yang ada.
+fn resolve_entry_candidate(
+    files: &HashMap<String, String>, dir: &str, rel: &str,
+) -> Option<String> {
+    if rel.starts_with("http") || rel.contains('*') {
+        return None;
+    }
+    let base = join_norm(dir, rel);
+    let mut tries = vec![base.clone()];
+    for e in [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"] {
+        tries.push(format!("{base}{e}"));
+        tries.push(format!("{base}/index{e}"));
+    }
+    // main menunjuk hasil build (dist/index.js) tapi sumbernya ada:
+    // coba tukar segmen dist/build/lib -> src.
+    for seg in ["/dist/", "/build/", "/lib/"] {
+        if let Some(i) = base.find(seg) {
+            let alt = format!("{}/src/{}", &base[..i], &base[i + seg.len()..]);
+            tries.push(alt.clone());
+            for e in [".tsx", ".ts", ".jsx", ".js", ".mjs"] {
+                tries.push(format!("{alt}{e}"));
+            }
+        }
+    }
+    tries.into_iter()
+        .find(|t| files.contains_key(t) && is_code_path(t) && !entry_excluded(t))
+}
+
+/// Entry dari package.json: remotion.entry, main, module, exports.
+/// Paket paling dangkal dulu; node_modules diabaikan.
+fn package_json_entries(files: &HashMap<String, String>) -> Vec<String> {
+    let mut pkgs: Vec<&String> = files.keys()
+        .filter(|k| (k.as_str() == "package.json" || k.ends_with("/package.json"))
+            && !entry_excluded(k))
+        .collect();
+    pkgs.sort_by_key(|k| entry_sort_key(k));
+    let mut out = Vec::new();
+    for pkg in pkgs {
+        let src = &files[pkg];
+        let dir = match pkg.rfind('/') {
+            Some(i) => &pkg[..i],
+            None => "",
+        };
+        let mut rels: Vec<String> = Vec::new();
+        if let Some(i) = src.find("\"remotion\"") {
+            for key in ["entry", "main"] {
+                if let Some(v) = json_string_value(src, key, i) {
+                    rels.push(v);
+                }
+            }
+        }
+        for key in ["main", "module", "exports", "."] {
+            if let Some(v) = json_string_value(src, key, 0) {
+                rels.push(v);
+            }
+        }
+        for rel in rels {
+            if let Some(hit) = resolve_entry_candidate(files, dir, &rel) {
+                if !out.contains(&hit) {
+                    out.push(hit);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Cari entry proyek. Prioritas lama (src/index, index root)
+/// persis seperti sebelumnya; pencarian luas hanya bila itu gagal,
+/// jadi proyek yang sudah jalan tidak berubah sama sekali.
+fn find_entry(files: &HashMap<String, String>) -> Option<String> {
+    // Tier 1 (lama, identik): src/index.* di mana pun / index.* root.
+    if let Some(e) = files.keys()
         .filter(|k| {
             !k.contains("__MACOSX")
                 && ["src/index.ts", "src/index.tsx", "src/index.js",
@@ -5185,15 +5320,109 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
         })
         .min_by_key(|k| k.len())
         .cloned()
-        .ok_or("src/index.ts(x) tidak ditemukan di ZIP; ini bukan proyek Remotion?")?;
+    {
+        return Some(e);
+    }
+
+    let code: Vec<&String> = files.keys()
+        .filter(|k| is_code_path(k) && !entry_excluded(k))
+        .collect();
+    let base_name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let pick = |mut cands: Vec<String>| -> Option<String> {
+        cands.sort_by_key(|c| entry_sort_key(c));
+        cands.into_iter().next()
+    };
+
+    // Tier 2: package.json yang entry-nya memanggil registerRoot.
+    let pkg_entries = package_json_entries(files);
+    if let Some(e) = pkg_entries.iter()
+        .find(|e| calls_register_root(&files[*e]))
+    {
+        return Some(e.clone());
+    }
+
+    // Tier 3: index.* bersarang yang memanggil registerRoot.
+    if let Some(e) = pick(code.iter()
+        .filter(|k| base_name(k).starts_with("index.")
+            && calls_register_root(&files[**k]))
+        .map(|k| (*k).clone()).collect())
+    {
+        return Some(e);
+    }
+
+    // Tier 4: src/Root.* yang memanggil registerRoot.
+    if let Some(e) = pick(code.iter()
+        .filter(|k| (k.starts_with("src/Root.") || k.contains("/src/Root."))
+            && calls_register_root(&files[**k]))
+        .map(|k| (*k).clone()).collect())
+    {
+        return Some(e);
+    }
+
+    // Tier 5: file mana pun yang memanggil registerRoot
+    // (src/main.tsx, entry.ts, app.tsx, ...). Nama lazim didahulukan.
+    let mut any_root: Vec<String> = code.iter()
+        .filter(|k| calls_register_root(&files[**k]))
+        .map(|k| (*k).clone()).collect();
+    any_root.sort_by_key(|c| {
+        let name = base_name(c).to_lowercase();
+        let bonus = if ["main.", "index.", "root.", "entry.", "app."]
+            .iter().any(|p| name.starts_with(p)) { 0 } else { 1 };
+        (bonus, entry_sort_key(c))
+    });
+    if let Some(e) = any_root.into_iter().next() {
+        return Some(e);
+    }
+
+    // Tier 6: package.json apa adanya (entry tidak registerRoot
+    // sendiri, mis. re-export; wrapper di akhir bundle menolong).
+    if let Some(e) = pkg_entries.into_iter().next() {
+        return Some(e);
+    }
+
+    // Tier 7: index.* bersarang apa pun.
+    if let Some(e) = pick(code.iter()
+        .filter(|k| base_name(k).starts_with("index."))
+        .map(|k| (*k).clone()).collect())
+    {
+        return Some(e);
+    }
+
+    // Tier 8: Root.* (src/ dulu) tanpa registerRoot; ekspor
+    // Root/default didaftarkan wrapper di akhir bundle.
+    let mut roots: Vec<String> = code.iter()
+        .filter(|k| base_name(k).starts_with("Root."))
+        .map(|k| (*k).clone()).collect();
+    roots.sort_by_key(|c| {
+        let prio = if c.starts_with("src/") || c.contains("/src/") { 0 } else { 1 };
+        (prio, entry_sort_key(c))
+    });
+    roots.into_iter().next()
+}
+
+/// Bundle manifest proyek jadi JS, atau "ERR:<pesan>".
+pub fn bundle_project(manifest_json: &str) -> String {
+    match bundle_inner(manifest_json) {
+        Ok(js) => js,
+        Err(e) => format!("ERR:{e}"),
+    }
+}
+
+fn bundle_inner(manifest_json: &str) -> Result<String, String> {
+    let files = parse_manifest(manifest_json)?;
+    // Entry: src/index dulu (lama), lalu package.json / index
+    // bersarang / src/Root / file pemanggil registerRoot.
+    let entry = find_entry(&files)
+        .ok_or("entry proyek tidak ditemukan di ZIP (dicari src/index.ts(x), package.json main, index.ts(x), src/Root.ts(x), file yang memanggil registerRoot) dan bukan format mesin (video.json + scripts/mesin.js). Ini bukan proyek Remotion?")?;
 
     // Alias @/~/ = src/ dari akar proyek. Akar diturunkan dari
     // entry, bukan diasumsikan di root manifest: manifest nested
     // (proyek/src/index.ts) aliasnya proyek/src/, manifest root
     // tetap src/ persis seperti sebelumnya.
-    let alias_from = if let Some(idx) = entry.rfind("/src/index.") {
+    let alias_from = if let Some(idx) = entry.rfind("/src/") {
+        // proyek/src/<entry apa pun> -> alias @/ = proyek/src/
         format!("{}src/index.ts", &entry[..idx + 1])
-    } else if entry.starts_with("src/index.") {
+    } else if entry.starts_with("src/") {
         "src/index.ts".to_string()
     } else {
         match entry.rfind('/') {
@@ -5325,7 +5554,7 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
         ));
     }
     out.push_str(&format!(
-        "try{{__require('{}');}}catch(e){{window.__bundleError=__errText(e);}}\n",
+        "try{{var __entryExports=__require('{}');         if(!window.__root&&__entryExports){{         var __rootComp=__entryExports.Root||__entryExports.default;         if(typeof __rootComp==='function')window.__root=__rootComp;}}         }}catch(e){{window.__bundleError=__errText(e);}}\n",
         sq_escape(&entry)));
     Ok(out)
 }
@@ -6102,4 +6331,58 @@ mod tests {
         assert!(js.contains("a<b>.5"), "perbandingan .5 rusak: {js}");
     }
 
+    #[test]
+    fn entry_detection_expanded() {
+        // balap-motor.zip: tidak ada src/index; entry harus ketemu
+        // lewat pola lain. Tiap pola diuji sendiri-sendiri.
+        let root = "import {Composition} from 'remotion';\
+            export const Root=()=><Composition id=\"E\" component={Root} \
+            durationInFrames={1} fps={30} width={10} height={10}/>;";
+        let reg = "import {registerRoot} from 'remotion';\
+            import {Root} from './Root';registerRoot(Root);";
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            // package.json main
+            vec![("package.json", "{\"main\":\"src/main.ts\"}"),
+                 ("src/main.ts", reg), ("src/Root.tsx", root)],
+            // package.json remotion.entry + folder bersarang
+            vec![("balap-motor/package.json",
+                  "{\"remotion\":{\"entry\":\"./entry.tsx\"}}"),
+                 ("balap-motor/entry.tsx",
+                  "import {registerRoot} from 'remotion';\
+                   import {Root} from './src/Root';registerRoot(Root);"),
+                 ("balap-motor/src/Root.tsx", root)],
+            // index bersarang memanggil registerRoot
+            vec![("balap-motor/index.tsx", reg),
+                 ("balap-motor/Root.tsx", root)],
+            // src/Root yang registerRoot sendiri
+            vec![("src/Root.tsx",
+                  "import {registerRoot,Composition} from 'remotion';\
+                   const Root=()=><Composition id=\"E\" component={Root} \
+                   durationInFrames={1} fps={30} width={10} height={10}/>;\
+                   registerRoot(Root);")],
+            // file mana pun memanggil registerRoot (src/main.tsx)
+            vec![("src/main.tsx", reg), ("src/Root.tsx", root)],
+            // Root tanpa registerRoot (wrapper ekspor)
+            vec![("src/Root.tsx", root)],
+            // index bersarang tanpa registerRoot, re-export Root
+            vec![("balap-motor/index.ts", "export {Root} from './Root';"),
+                 ("balap-motor/Root.tsx", root)],
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let js = bundle_project(&manifest(case));
+            assert!(!js.starts_with("ERR:"), "kasus {i}: {js}");
+        }
+        // Prioritas lama: src/index menang atas file registerRoot lain.
+        let m = manifest(&[
+            ("src/index.ts", reg), ("src/Root.tsx", root),
+            ("lain/main.ts",
+             "import {registerRoot} from 'remotion';registerRoot(()=>null);"),
+        ]);
+        let js = bundle_project(&m);
+        assert!(js.contains("__require('src/index.ts')"), "{js}");
+        assert!(!js.contains("lain/main.ts"), "entry lama berubah: {js}");
+        // Bukan proyek sama sekali: error jelas menyebut yang dicari.
+        let js = bundle_project(&manifest(&[("readme.txt", "halo")]));
+        assert!(js.starts_with("ERR:entry proyek tidak ditemukan"), "{js}");
+    }
 }

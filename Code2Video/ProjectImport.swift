@@ -81,18 +81,49 @@ enum ProjectImporter {
             !e.name.contains("__MACOSX")
                 && indexNames.contains(where: { e.name.hasSuffix($0) })
         }.sorted { $0.name.count < $1.name.count }
-        guard let indexEntry = candidates.first,
-              let matched = indexNames.first(where: { indexEntry.name.hasSuffix($0) })
-        else {
-            // Bukan Remotion: coba format mesin (video.json +
-            // scripts/mesin.js) sebelum menyerah.
+        let prefix: String
+        if let indexEntry = candidates.first,
+           let matched = indexNames.first(where: { indexEntry.name.hasSuffix($0) }) {
+            prefix = String(indexEntry.name.dropLast(matched.count))
+        } else {
+            // Bukan src/index: format mesin dulu (persis lama),
+            // lalu entry lain (package.json/index bersarang/
+            // src/Root/file registerRoot) diputuskan bundler Rust.
             if let mesin = try importMesin(url: url, entries: entries, data: data) {
                 return mesin
             }
-            throw ProjectImportError.message(
-                "src/index.ts(x) tidak ditemukan di ZIP, dan bukan format mesin (video.json + scripts/mesin.js). Ini bukan proyek Remotion?")
+            let codeExts = [".ts", ".tsx", ".js", ".jsx", ".mjs"]
+            let entryNames = ["index.", "Root.", "main.", "entry.", "app."]
+            let fallback = entries.filter { e in
+                let name = e.name
+                let base = name.split(separator: "/").last.map(String.init) ?? name
+                return !name.contains("__MACOSX")
+                    && !name.contains("node_modules/")
+                    && (base == "package.json"
+                        || (codeExts.contains(where: { name.hasSuffix($0) })
+                            && (name.hasPrefix("src/") || name.contains("/src/")
+                                || entryNames.contains(where: { base.hasPrefix($0) }))))
+            }.sorted { $0.name.count < $1.name.count }.first
+            guard let fallback else {
+                if entries.contains(where: {
+                    $0.name.hasSuffix(".py") || $0.name.hasSuffix("requirements.txt")
+                }) {
+                    throw ProjectImportError.message(
+                        "ZIP ini proyek Python (render.py), bukan Remotion/mesin — Python tidak bisa jalan di HP. Render di komputer/Colab sesuai BACA-DULU.txt, atau pakai versi Remotion-nya.")
+                }
+                throw ProjectImportError.message(
+                    "entry proyek tidak ditemukan di ZIP (dicari src/index.ts(x), package.json, index.ts(x), src/Root.ts(x)), dan bukan format mesin (video.json + scripts/mesin.js). Ini bukan proyek Remotion?")
+            }
+            if let r = fallback.name.range(of: "/src/") {
+                prefix = String(fallback.name[..<r.lowerBound]) + "/"
+            } else if fallback.name.hasPrefix("src/") {
+                prefix = ""
+            } else if let slash = fallback.name.lastIndex(of: "/") {
+                prefix = String(fallback.name[...slash])
+            } else {
+                prefix = ""
+            }
         }
-        let prefix = String(indexEntry.name.dropLast(matched.count))
         let projectName = prefix.split(separator: "/").last.map(String.init)
             ?? url.deletingPathExtension().lastPathComponent
 
@@ -118,6 +149,7 @@ enum ProjectImporter {
             ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac",
             ".mp4": "video/mp4", ".webm": "video/webm",
             ".mov": "video/quicktime",
+            ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
         ]
         // Audio/video public/ ditangani native (mux/placeholder),
         // bukan __assets: jangan embed data URI raksasa yang tak dipakai.
@@ -133,7 +165,6 @@ enum ProjectImporter {
                 || rel.contains("/node_modules/") { continue }
             let lower = rel.lowercased()
             let isSource = sourceExts.contains(where: { lower.hasSuffix($0) })
-                && !lower.hasSuffix("package.json")
                 && !lower.hasSuffix("package-lock.json")
                 && !lower.hasSuffix("tsconfig.json")
             let isAudio = rel.hasPrefix("public/")
