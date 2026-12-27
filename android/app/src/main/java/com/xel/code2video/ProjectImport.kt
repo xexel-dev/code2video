@@ -5,12 +5,17 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URLEncoder
 import java.util.zip.Inflater
 
 /**
  * Proyek Remotion dari ZIP yang sudah dibundle Rust jadi satu JS.
  * Cerminan `ImportedProject` di iOS (ProjectImport.swift).
  */
+/** Satu aset proyek di disk, disajikan ke WebView lewat intercept
+ * https://c2v-assets.local/ (bukan base64 di halaman). */
+data class C2VAssetFile(val file: File, val mime: String)
+
 data class ImportedProject(
     val name: String,
     val bundleJS: String,
@@ -25,6 +30,11 @@ data class ImportedProject(
      * persis yang dicari `__assetValue` bundler.
      */
     val assets: Map<String, String>,
+    /** Aset besar di disk berkunci sama seperti [assets]; nilai
+     * [assets] untuk kunci ini URL c2v-assets.local. */
+    val assetFiles: Map<String, C2VAssetFile> = emptyMap(),
+    /** Folder cache aset disk proyek ini. */
+    val assetDir: File? = null,
     /** Format mesin (video.json + scripts/mesin.js), bukan Remotion. */
     val isMesin: Boolean = false,
     /** Mix musik+SFX hasil sintesis halaman sudah diambil. */
@@ -72,7 +82,17 @@ object ProjectImporter {
     private const val MAX_ENTRY_BYTES = 64 * 1024 * 1024
     private const val MAX_SOURCE_BYTES = 32 * 1024 * 1024
     /** Satu aset biner (gambar/font/audio/video) maksimum di-embed. */
-    private const val MAX_ASSET_BYTES = 32 * 1024 * 1024
+    private const val MAX_ASSET_BYTES = 96 * 1024 * 1024
+    // Aset di atas ini (atau anggaran embed habis) ke disk + URL
+    // intercept, bukan data URI base64 (OOM web process; shell
+    // lama menduplikasi base64 di 3 kunci __assets).
+    private const val EMBED_ASSET_MAX_BYTES = 1024 * 1024
+    private const val EMBED_ASSETS_BUDGET_BYTES = 8 * 1024 * 1024
+
+    /** URL intercept untuk satu kunci aset (encode penuh). */
+    fun assetUrl(key: String): String =
+        "https://c2v-assets.local/" +
+            URLEncoder.encode(key, "UTF-8").replace("+", "%20")
     /** Total semua entry terekstrak dalam satu impor. */
     private const val MAX_TOTAL_EXTRACTED_BYTES = 192L * 1024 * 1024
 
@@ -239,6 +259,10 @@ object ProjectImporter {
 
         val manifest = JSONObject()
         val assets = mutableMapOf<String, String>()
+        val assetFiles = mutableMapOf<String, C2VAssetFile>()
+        var assetDir: File? = null
+        var assetSeq = 0
+        var embeddedBytes = 0
         val audioCandidates = mutableListOf<AudioCandidate>()
 
         for (entry in entries) {
@@ -281,17 +305,42 @@ object ProjectImporter {
                 manifest.put(rel, String(raw, Charsets.UTF_8))
             }
             if (isAsset && assetExt != null && raw.size <= MAX_ASSET_BYTES) {
-                val uri = "data:${assetMimes[assetExt]};base64," +
-                    Base64.encodeToString(raw, Base64.NO_WRAP)
-                // Kunci path penuh selalu: "src/a/logo.png" /
-                // "public/a/logo.png" — dua file bernama sama di
-                // folder berbeda tidak bertabrakan.
-                assets[rel] = uri
-                if (rel.startsWith("public/")) {
-                    // Kunci lama staticFile: nama file + path relatif
-                    // tanpa public/.
-                    assets[rel.substringAfterLast('/')] = uri
-                    assets[rel.substring("public/".length)] = uri
+                val keys = if (rel.startsWith("public/")) {
+                    listOf(
+                        rel,
+                        rel.substringAfterLast('/'),
+                        rel.substring("public/".length),
+                    )
+                } else {
+                    listOf(rel)
+                }
+                if (raw.size <= EMBED_ASSET_MAX_BYTES &&
+                    embeddedBytes + raw.size <= EMBED_ASSETS_BUDGET_BYTES
+                ) {
+                    embeddedBytes += raw.size
+                    val uri = "data:${assetMimes[assetExt]};base64," +
+                        Base64.encodeToString(raw, Base64.NO_WRAP)
+                    // Tanpa kunci basename: __assetValue fallback
+                    // basename unik; duplikasi base64 = kelas OOM ini.
+                    val embedKeys = if (rel.startsWith("public/")) {
+                        listOf(rel, rel.substring("public/".length))
+                    } else {
+                        listOf(rel)
+                    }
+                    for (key in embedKeys) assets[key] = uri
+                } else {
+                    val dir = assetDir ?: File(
+                        context.cacheDir,
+                        "c2v-assets-${System.currentTimeMillis()}",
+                    ).apply { mkdirs() }.also { assetDir = it }
+                    assetSeq += 1
+                    val file = File(dir, "$assetSeq$assetExt")
+                    file.writeBytes(raw)
+                    val assetFile = C2VAssetFile(file, assetMimes[assetExt]!!)
+                    for (key in keys) {
+                        assets[key] = assetUrl(key)
+                        assetFiles[key] = assetFile
+                    }
                 }
             }
         }
@@ -319,6 +368,7 @@ object ProjectImporter {
         val bundle = RustBridge.bundleProject(manifest.toString())
         if (bundle.startsWith("ERR:")) {
             audioFile?.delete()
+            assetDir?.deleteRecursively()
             throw IllegalStateException(bundle.substring(4))
         }
         return ImportedProject(
@@ -327,6 +377,8 @@ object ProjectImporter {
             audioFile = audioFile,
             audioName = audioName,
             assets = assets,
+            assetFiles = assetFiles,
+            assetDir = assetDir,
         )
     }
 
@@ -369,9 +421,26 @@ object ProjectImporter {
         } else {
             vendorMarker = "/*c2v-three*/"
         }
-        var fontB64 = "null"
+        // Font/VO mesin ke disk + URL intercept (fetch di shim),
+        // bukan base64 di bundle.
+        val assetFiles = mutableMapOf<String, C2VAssetFile>()
+        var assetDir: File? = null
+        fun storeMesinAsset(key: String, ext: String, mime: String, raw: ByteArray): String {
+            val dir = assetDir ?: File(
+                context.cacheDir,
+                "c2v-assets-${System.currentTimeMillis()}",
+            ).apply { mkdirs() }.also { assetDir = it }
+            val file = File(dir, "${assetFiles.size + 1}$ext")
+            file.writeBytes(raw)
+            assetFiles[key] = C2VAssetFile(file, mime)
+            return "\"" + assetUrl(key) + "\""
+        }
+        var fontUrl = "null"
         entry("assets/font.ttf")?.let {
-            fontB64 = "\"" + Base64.encodeToString(extract(it, data, budget, MAX_ASSET_BYTES), Base64.NO_WRAP) + "\""
+            fontUrl = storeMesinAsset(
+                "__mesin/font.ttf", ".ttf", "font/ttf",
+                extract(it, data, budget, MAX_ASSET_BYTES),
+            )
         }
         val voEntry = entry("vo.mp3") ?: entry("audio.mp3") ?: entries.firstOrNull {
             it.name.startsWith(prefix) &&
@@ -380,10 +449,10 @@ object ProjectImporter {
         }
         var audioFile: File? = null
         var audioName: String? = null
-        var voB64 = "null"
+        var voUrl = "null"
         if (voEntry != null) {
             val raw = extract(voEntry, data, budget, MAX_SOURCE_BYTES)
-            voB64 = "\"" + Base64.encodeToString(raw, Base64.NO_WRAP) + "\""
+            voUrl = storeMesinAsset("__mesin/vo.mp3", ".mp3", "audio/mpeg", raw)
             val tmp = File(context.cacheDir, "c2v-vo-${System.currentTimeMillis()}.mp3")
             tmp.writeBytes(raw)
             audioFile = tmp
@@ -398,8 +467,8 @@ object ProjectImporter {
                 "if(window.THREE&&!window.__THREE)window.__THREE=window.THREE;\n"
         val bundle = vendorMarker +
             "window.__mesinSpec=" + spec.trim() +
-            ";window.__mesinVoB64=" + voB64 +
-            ";window.__mesinFontB64=" + fontB64 + ";\n" +
+            ";window.__mesinVoUrl=" + voUrl +
+            ";window.__mesinFontUrl=" + fontUrl + ";\n" +
             threeJS + threeAlias + mesinJS + "\n" + RustBridge.mesinShimJs()
         val projectName = prefix.trimEnd('/').substringAfterLast('/')
             .ifEmpty { displayName.substringBeforeLast('.').ifEmpty { displayName } }
@@ -409,6 +478,8 @@ object ProjectImporter {
             audioFile = audioFile,
             audioName = audioName,
             assets = emptyMap(),
+            assetFiles = assetFiles,
+            assetDir = assetDir,
             isMesin = true,
         )
     }

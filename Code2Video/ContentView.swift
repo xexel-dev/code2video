@@ -387,7 +387,7 @@ struct ContentView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
-                Text("0.1.7 beta")
+                Text("0.1.8 beta")
                     .font(.system(.caption2, design: .monospaced).weight(.medium))
                     .foregroundStyle(Theme.accent)
                     .padding(.horizontal, 8)
@@ -825,7 +825,9 @@ struct ContentView: View {
                 timelineRuler(fraction: Double(previewFrame)
                     / Double(max(Int(duration) * fps, 1)))
                 stageBox(aspect: CGFloat(resolution.width) / CGFloat(resolution.height)) {
-                    PreviewWebView(html: previewHTML(), token: previewToken) { frame in
+                    PreviewWebView(html: previewHTML(), token: previewToken,
+                                   paused: engine.isRendering
+                                       || projectEngine.isRendering) { frame in
                         previewFrame = frame
                     }
                 } chip: {
@@ -1506,6 +1508,11 @@ struct ContentView: View {
           var lastFrame = -1;
           var total = Math.max(1, Math.round(\(duration) * \(fps)));
           function loop(now){
+            if (window.__c2vPaused) {
+              start = now - (lastFrame < 0 ? 0 : lastFrame / \(fps) * 1000);
+              requestAnimationFrame(loop);
+              return;
+            }
             var frame = Math.floor(((now - start) / 1000) * \(fps)) % total;
             // Gambar hanya saat frame berubah: rAF 60Hz menggambar ulang
             // frame yang sama bikin kedip/ghost, dan t dari frame persis
@@ -1552,6 +1559,9 @@ struct ContentView: View {
 struct PreviewWebView: UIViewRepresentable {
     let html: String
     let token: Int
+    /// Loop preview dijeda selama render (paritas Android): canvas
+    /// preview resolusi penuh tidak ikut membebani GPU/memori.
+    var paused: Bool = false
     var onFrame: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(onFrame: onFrame) }
@@ -1577,6 +1587,11 @@ struct PreviewWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onFrame = onFrame
+        if context.coordinator.lastPaused != paused {
+            context.coordinator.lastPaused = paused
+            webView.evaluateJavaScript(
+                "window.__c2vPaused=\(paused ? "true" : "false")")
+        }
         if context.coordinator.lastToken != token {
             context.coordinator.lastToken = token
             context.coordinator.load(html: html, token: token)
@@ -1585,6 +1600,7 @@ struct PreviewWebView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var lastToken: Int = -1
+        var lastPaused: Bool = false
         var onFrame: (Int) -> Void
         weak var webView: WKWebView?
         private var lastHTML: String = ""
@@ -1638,6 +1654,9 @@ struct PreviewWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             terminateReloads = 0
+            if lastPaused {
+                webView.evaluateJavaScript("window.__c2vPaused=true")
+            }
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

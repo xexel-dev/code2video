@@ -10,8 +10,8 @@ android {
         applicationId = "com.xel.code2video"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
-        versionName = "0.1.7-beta"
+        versionCode = 18
+        versionName = "0.1.8-beta"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildTypes { release { isMinifyEnabled = false } }

@@ -10,6 +10,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -19,6 +20,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
+import java.io.FileInputStream
+import java.net.URLDecoder
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -85,6 +88,12 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
 
     /** WebView mentah, untuk di-attach sebagai preview oleh UI. */
     fun webView(): WebView = webView
+
+    /** Aset proyek besar di disk, disajikan lewat intercept
+     * https://c2v-assets.local/<kunci ter-encode>. Pasang sebelum
+     * [load]; kunci dicari di map ini saja (tanpa path traversal). */
+    @Volatile
+    var assetFiles: Map<String, C2VAssetFile> = emptyMap()
 
     /**
      * Bridge `C2VFrame.frame(n)` untuk preview live mode Kode:
@@ -242,10 +251,60 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
      * digagalkan dengan pesan jelas, WebView di-destroy, dan engine
      * ditandai tidak bisa dipakai lagi (pemanggil membuat engine baru).
      */
+    /** Sajikan aset disk proyek; host lain diteruskan apa adanya
+     * (null = WebView menangani sendiri, jaringan memang tidak
+     * dipakai halaman app). Header CORS wajib untuk fetch/img
+     * crossOrigin dari halaman about:blank + canvas tak tainted. */
+    private fun interceptAsset(request: WebResourceRequest?): WebResourceResponse? {
+        val url = request?.url ?: return null
+        if (url.host != "c2v-assets.local") return null
+        val key = try {
+            URLDecoder.decode(
+                (url.encodedPath ?: "").removePrefix("/"), "UTF-8",
+            )
+        } catch (e: Exception) {
+            return WebResourceResponse(
+                "text/plain", "UTF-8", 400, "Bad Request",
+                mapOf("Access-Control-Allow-Origin" to "*"),
+                "kunci aset tidak valid".byteInputStream(),
+            )
+        }
+        val asset = assetFiles[key]
+        if (asset == null || !asset.file.isFile) {
+            return WebResourceResponse(
+                "text/plain", "UTF-8", 404, "Not Found",
+                mapOf("Access-Control-Allow-Origin" to "*"),
+                "aset tidak ditemukan: $key".byteInputStream(),
+            )
+        }
+        return try {
+            WebResourceResponse(
+                asset.mime, null, 200, "OK",
+                mapOf(
+                    "Access-Control-Allow-Origin" to "*",
+                    "Cache-Control" to "no-store",
+                    "Content-Length" to asset.file.length().toString(),
+                ),
+                FileInputStream(asset.file),
+            )
+        } catch (e: Exception) {
+            WebResourceResponse(
+                "text/plain", "UTF-8", 500, "Error",
+                mapOf("Access-Control-Allow-Origin" to "*"),
+                "aset gagal dibaca".byteInputStream(),
+            )
+        }
+    }
+
     private fun makeClient(
         onFinished: (() -> Unit)?,
         onMainFrameError: ((String) -> Unit)?,
     ): WebViewClient = object : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?,
+        ): WebResourceResponse? = interceptAsset(request)
+
         override fun onPageFinished(view: WebView?, url: String?) {
             onFinished?.invoke()
         }

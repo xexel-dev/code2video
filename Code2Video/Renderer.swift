@@ -159,12 +159,119 @@ func c2vNavigationAllowed(_ action: WKNavigationAction) -> Bool {
     return false
 }
 
+
+/// Sajikan aset proyek besar dari disk lewat skema c2v-asset://
+/// (pengganti base64 __assets yang membunuh web process).
+/// Kunci aset = path URL ter-encode penuh; file dicari dari map
+/// proyek aktif saja — path URL tidak pernah jadi path filesystem,
+/// jadi tidak ada traversal. Header CORS wajib: fetch/img
+/// crossOrigin dari halaman about:blank, dan canvas tidak tainted.
+/// Range didukung (elemen video/audio meminta potongan).
+final class C2VAssetSchemeHandler: NSObject, WKURLSchemeHandler {
+    var files: [String: C2VAssetFile] = [:]
+    private var stopped = Set<ObjectIdentifier>()
+    private let lock = NSLock()
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else {
+            task.didFailWithError(URLError(.badURL))
+            return
+        }
+        // path(percentEncoded:) lalu decode sekali: nama file berisi
+        // "%2F" literal tidak berubah jadi "/" palsu.
+        let encodedKey = String(url.path(percentEncoded: true).dropFirst())
+        let key = encodedKey.removingPercentEncoding ?? encodedKey
+        guard let file = files[key],
+              let handle = try? FileHandle(forReadingFrom: file.url),
+              let size = (try? file.url.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        var start = 0
+        var end = size - 1
+        var status = 200
+        if let range = task.request.value(forHTTPHeaderField: "Range"),
+           range.hasPrefix("bytes=") {
+            let parts = range.dropFirst(6).split(separator: "-",
+                                                 omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                if let a = Int(parts[0]) { start = max(0, a) }
+                if let b = Int(parts[1]) { end = min(size - 1, b) }
+                if start <= end { status = 206 }
+            }
+        }
+        var headers = [
+            "Content-Type": file.mime,
+            "Content-Length": "\(max(0, end - start + 1))",
+            "Access-Control-Allow-Origin": "*",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+        ]
+        if status == 206 {
+            headers["Content-Range"] = "bytes \(start)-\(end)/\(size)"
+        }
+        guard let response = HTTPURLResponse(
+            url: url, statusCode: status, httpVersion: "HTTP/1.1",
+            headerFields: headers) else {
+            try? handle.close()
+            task.didFailWithError(URLError(.badServerResponse))
+            return
+        }
+        task.didReceive(response)
+        // Alirkan per potong 1 MB di background: file 24 MB tidak
+        // pernah jadi satu Data/string di memori, UI tidak macet.
+        let id = ObjectIdentifier(task as AnyObject)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                try? handle.close()
+                // ObjectIdentifier bisa dipakai ulang objek baru:
+                // jangan tinggalkan id basi di set stopped.
+                if let self {
+                    self.lock.lock()
+                    self.stopped.remove(id)
+                    self.lock.unlock()
+                }
+            }
+            do {
+                try handle.seek(toOffset: UInt64(start))
+                var remaining = end - start + 1
+                while remaining > 0 {
+                    if let self, self.isStopped(id) { return }
+                    let chunk = try handle.read(
+                        upToCount: min(1024 * 1024, remaining)) ?? Data()
+                    if chunk.isEmpty { break }
+                    remaining -= chunk.count
+                    task.didReceive(chunk)
+                }
+                if let self, self.isStopped(id) { return }
+                task.didFinish()
+            } catch {
+                if let self, !self.isStopped(id) {
+                    task.didFailWithError(error)
+                }
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        lock.lock()
+        stopped.insert(ObjectIdentifier(task as AnyObject))
+        lock.unlock()
+    }
+
+    private func isStopped(_ id: ObjectIdentifier) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopped.contains(id)
+    }
+}
+
 /// Konfigurasi webview aman: data store non-persistent (tidak ada
 /// cookie/cache/localStorage yang tertinggal antar-proyek) + content
 /// rule list yang memblokir semua request jaringan remote
 /// (http/https/ws/wss/ftp, termasuk subresource img/script/fetch yang
-/// tidak lewat decidePolicyFor). Aset proyek memang tertanam sebagai
-/// data URI, jadi render tidak butuh jaringan.
+/// tidak lewat decidePolicyFor). Aset proyek data URI / skema
+/// c2v-asset lokal, jadi render tidak butuh jaringan.
 @MainActor
 final class C2VWebPolicy {
     static let shared = C2VWebPolicy()

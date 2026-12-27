@@ -288,8 +288,9 @@ pub fn config_json(spec: &str, vo_duration: f64) -> Result<String, String> {
 }
 
 /// Shim JS format mesin. Native menyisipkan sebelum shim ini:
-/// `window.__mesinSpec`, `window.__mesinVoB64` (atau null),
-/// `window.__mesinFontB64` (atau null), lalu three.min.js + mesin.js.
+/// `window.__mesinSpec`, `window.__mesinVoUrl`/`__mesinFontUrl`
+/// (URL skema aset app, disajikan dari disk) atau cadangan lama
+/// `__mesinVoB64`/`__mesinFontB64`, lalu three.min.js + mesin.js.
 pub const SHIM_JS: &str = concat!(r#"
 (function(){
 window.__c2vReady=false;window.__mixWavB64=null;
@@ -326,6 +327,12 @@ window.__setFrame=function(f){if(!window.__c2vReady)return;
   img.src=frameAt(f/fps)}catch(e){window.__lastFrameError=errText(e)}};
 function b64buf(b64){var bin=atob(b64),buf=new ArrayBuffer(bin.length),u=new Uint8Array(buf);
  for(var i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return buf}
+// VO/font dari disk via URL skema app (fetch arrayBuffer): tidak ada
+// salinan base64 VO/font di bundle/halaman. B64 lama tetap didukung.
+async function mesinBuf(url,b64){
+ if(url){var r=await fetch(url);if(!r.ok)throw new Error('aset mesin gagal dimuat: '+url);
+  return await r.arrayBuffer()}
+ return b64?b64buf(b64):null}
 // ---- Sintesis musik + SFX (cerminan scripts/audio.py format ini) ----
 var SR=44100,nadaCache={};
 function nada(f,d,decay,parsial){
@@ -403,14 +410,17 @@ function energi(vo){
  return out}
 (async function(){
  try{
-  if(window.__mesinFontB64&&window.FontFace){
-   try{var ff=new FontFace(spec.font||'Cerita',b64buf(window.__mesinFontB64));
+  var fontBuf=await mesinBuf(window.__mesinFontUrl,window.__mesinFontB64)
+    .catch(function(){return null});
+  if(fontBuf&&window.FontFace){
+   try{var ff=new FontFace(spec.font||'Cerita',fontBuf);
     await Promise.race([ff.load(),new Promise(function(r){setTimeout(r,3000)})]);
     document.fonts.add(ff)}catch(e){}}
   var vo=new Float32Array(0);
-  if(window.__mesinVoB64){
+  var voBuf=await mesinBuf(window.__mesinVoUrl,window.__mesinVoB64);
+  if(voBuf){
    var ctx=new (window.OfflineAudioContext||window.webkitOfflineAudioContext)(1,1,SR);
-   var buf=await ctx.decodeAudioData(b64buf(window.__mesinVoB64));
+   var buf=await ctx.decodeAudioData(voBuf);
    vo=buf.getChannelData(0);
    durasi=Math.max(durasi,buf.duration)}
   if(!(durasi>0))throw new Error('video.json: durasi tidak terbaca (subtitle/penutup kosong dan tidak ada vo.mp3)');
@@ -421,8 +431,8 @@ function energi(vo){
   // di halaman app (about:blank) URL itu gagal, promise reject, dan
   // renderer tidak pernah dibuat -> preview hitam. Alihkan FontFace
   // url(...) ke font tertanam, lalu TUNGGU siapkan selesai.
-  if(window.__mesinFontB64&&window.FontFace&&!window.__c2vFontPatched){
-   window.__c2vFontPatched=true;var OrigFF=window.FontFace,fontBuf=b64buf(window.__mesinFontB64);
+  if(fontBuf&&window.FontFace&&!window.__c2vFontPatched){
+   window.__c2vFontPatched=true;var OrigFF=window.FontFace;
    window.FontFace=function(family,source,desc){
     if(typeof source==='string'&&/url\(/.test(source)&&source.indexOf('data:')<0)
      return new OrigFF(family,fontBuf,desc);
@@ -431,7 +441,13 @@ function energi(vo){
   await Promise.race([Promise.resolve(window.siapkan(spec)),
    new Promise(function(_,rej){setTimeout(function(){
     rej(new Error('siapkan(spec) tidak selesai dalam 20 detik'))},20000)})]);
-  try{window.__mixWavB64=buatMix(vo)}catch(e){window.__mixWavB64=null}
+  // Mix WAV dihitung LAZY saat native meminta (__makeMix): string
+  // base64 mix durasi panjang puluhan MB, dan webview render tidak
+  // membutuhkannya (native sudah mengambilnya saat load preview).
+  window.__makeMix=function(){
+   if(window.__mixWavB64)return window.__mixWavB64;
+   try{window.__mixWavB64=buatMix(vo)}catch(e){window.__mixWavB64=null}
+   return window.__mixWavB64};
  }catch(e){window.__bundleError=errText(e)}
  window.__c2vReady=true;
 })();

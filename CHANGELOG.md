@@ -3,6 +3,30 @@
 All notable changes to Code2Video are recorded here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.8 beta] — 2026-12-27
+
+- Fix OOM render (iPhone 12, balap-motor): binary assets over 1 MB
+  (or past an 8 MB embed budget) are no longer embedded as base64
+  data URIs in `window.__assets` — the old shell duplicated each
+  base64 asset under 3 keys, so a 45 MB model project produced a
+  ~180 MB HTML page and the render web process was terminated.
+  Large assets are written to disk at import and served to the
+  WebView through a custom scheme (`c2v-asset://` via
+  WKURLSchemeHandler on iOS, `https://c2v-assets.local/` intercept
+  on Android) with CORS headers and Range support; `staticFile`
+  returns that URL, so `fetch(staticFile(...))` works without a
+  base64 copy. Small assets keep the exact old data-URI behavior.
+  Per-asset cap raised 32 MB -> 96 MB, total assets 64 MB -> 256 MB
+  (iOS). Mesin-format VO/font are served from disk the same way
+  instead of base64 in the bundle.
+- Fix: the ZIP preview WebView is released during render and
+  restored afterwards (preview + render used to hold the same
+  bundle/models in two web processes at once). iOS and Android.
+- Fix: mesin music/SFX mix WAV is synthesized lazily when native
+  asks for it and freed after fetching, instead of a base64 string
+  held in every WebView. iOS code-mode preview loop now pauses
+  during render (Android already did).
+
 ## [0.1.7 beta] — 2026-12-27
 
 - Fix: ZIP projects without `src/index.ts(x)` (e.g. balap-motor.zip)

@@ -520,15 +520,21 @@ private fun App() {
                 // Project/config lama baru diganti setelah load sukses;
                 // audio proyek lama dibersihkan dari cache.
                 val oldAudio = project?.audioFile
+                val oldAssetDir = project?.assetDir
                 val oldResult = result
                 project = p; config = loadedConfig; result = null; frame = 0f
                 if (oldAudio != null && oldAudio != p.audioFile) oldAudio.delete()
+                if (oldAssetDir != null && oldAssetDir != p.assetDir) {
+                    oldAssetDir.deleteRecursively()
+                }
                 oldResult?.delete()
                 status = "${p.name} · ${loadedConfig.width}×${loadedConfig.height} · ${loadedConfig.fps} fps · ${loadedConfig.durationInFrames} frame"
                 runCatching { RenderEngine.previewFrame(e, 0) }
             } catch (ex: OutOfMemoryError) {
                 imported?.audioFile?.delete()
+                imported?.assetDir?.deleteRecursively()
                 project?.audioFile?.delete()
+                project?.assetDir?.deleteRecursively()
                 result?.delete()
                 project = null; config = null; result = null; frame = 0f
                 runCatching { engine?.destroy() }
@@ -538,6 +544,8 @@ private fun App() {
                     "Out of memory loading project; ZIP too large for this phone",
                 )
             } catch (ex: Exception) {
+                imported?.assetDir?.deleteRecursively()
+                project?.assetDir?.deleteRecursively()
                 // Load gagal: config/project lama dibersihkan supaya
                 // tidak ada pasangan config lama + proyek baru yang
                 // bisa ter-render, dan engine (mungkin renderer-nya
@@ -566,6 +574,14 @@ private fun App() {
         val codeSnapshot = code
         cancelled = false; progress = 0f
         job = scope.launch {
+            // Preview proyek dilepas selama render: dua WebView
+            // memuat bundle + model yang sama membunuh renderer
+            // (OOM). Dipulihkan di finally ke frame scrub terakhir.
+            val previewEngine = if (modeSnapshot == 0) engine else null
+            if (previewEngine != null) {
+                runCatching { previewEngine.destroy() }
+                if (engine === previewEngine) engine = null
+            }
             try {
                 val r = if (modeSnapshot == 0) {
                     val p = projectSnapshot ?: error(t("Pilih ZIP dulu", "Pick a ZIP first"))
@@ -584,6 +600,24 @@ private fun App() {
                     "Out of memory while rendering; lower the resolution/simplify the project",
                 )
             } catch (ex: Exception) { status = ex.message ?: "Error" }
+            if (previewEngine != null && projectSnapshot != null &&
+                configSnapshot != null && engine == null
+            ) {
+                // Pulihkan preview (best-effort: gagal muat ulang
+                // tidak mengubah hasil/status render).
+                runCatching {
+                    val e = WebEngine(
+                        ctx,
+                        hardwareLayer = renderModeSnapshot != RenderMode.STANDARD,
+                    )
+                    engine = e
+                    RenderEngine.loadProject(ctx, e, projectSnapshot)
+                    RenderEngine.previewFrame(e, frame.toInt())
+                }.onFailure {
+                    runCatching { engine?.destroy() }
+                    engine = null
+                }
+            }
             progress = -1f
         }
     }
@@ -611,7 +645,7 @@ private fun App() {
                 }
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        "0.1.7 beta", color = Amber, fontFamily = FontFamily.Monospace,
+                        "0.1.8 beta", color = Amber, fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                         modifier = Modifier.clip(CircleShape).background(Amber.copy(alpha = 0.28f))
                             .border(1.dp, Amber.copy(alpha = 0.55f), CircleShape)
@@ -842,7 +876,7 @@ private fun App() {
                 }
             }
             Text(
-                "Code2Video 0.1.7 beta · by @xexvyl", color = Muted, fontSize = 12.sp,
+                "Code2Video 0.1.8 beta · by @xexvyl", color = Muted, fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
             )
         }

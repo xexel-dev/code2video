@@ -1,6 +1,13 @@
 import Foundation
 import Compression
 
+/// Satu aset proyek di disk, disajikan ke WKWebView lewat skema
+/// kustom c2v-asset:// (WKURLSchemeHandler), bukan base64 di halaman.
+struct C2VAssetFile: Sendable {
+    var url: URL
+    var mime: String
+}
+
 /// Proyek Remotion dari ZIP yang sudah dibundle Rust jadi satu JS.
 struct ImportedProject: Sendable {
     var name: String
@@ -12,6 +19,14 @@ struct ImportedProject: Sendable {
     /// path penuh, src/ berkunci path penuh (mis. "src/a/logo.png")
     /// persis yang dicari __assetValue bundler.
     var assets: [String: String] = [:]
+    /// Aset besar di disk berkunci sama seperti `assets`; nilai
+    /// `assets` untuk kunci ini adalah URL c2v-asset://, bukan data
+    /// URI. Handler skema mencari file dari map ini (bukan dari path
+    /// URL, jadi tidak ada path traversal).
+    var assetFiles: [String: C2VAssetFile] = [:]
+    /// Folder tmp aset disk proyek ini (dibersihkan saat proyek
+    /// diganti / tmp lama >24 jam).
+    var assetDir: URL?
     /// Format mesin (video.json + scripts/mesin.js), bukan Remotion.
     var isMesin: Bool = false
     /// Mix musik+SFX hasil sintesis halaman sudah diambil jadi audioURL.
@@ -42,8 +57,34 @@ enum ProjectImporter {
     private static let maxZipBytes = 512 * 1024 * 1024
     private static let maxEntryBytes = 256 * 1024 * 1024
     private static let maxManifestBytes = 64 * 1024 * 1024
-    private static let maxAssetsBytes = 64 * 1024 * 1024
+    private static let maxAssetsBytes = 256 * 1024 * 1024
     private static let maxEntries = 10_000
+    /// Aset di atas ini (atau setelah anggaran embed habis) ditulis
+    /// ke disk + URL skema, bukan data URI base64 di halaman:
+    /// base64 aset balap-motor ±60 MB (x3 kunci __assets = shell
+    /// ±180 MB) membunuh web process iPhone 12 saat render.
+    /// Aset kecil tetap data URI persis seperti sebelumnya.
+    private static let embedAssetMaxBytes = 1024 * 1024
+    private static let embedAssetsBudgetBytes = 8 * 1024 * 1024
+
+    /// URL skema untuk satu kunci aset (kunci di-encode penuh,
+    /// termasuk "/", supaya handler memetakannya persis).
+    static func assetURLString(key: String) -> String {
+        let allowed = CharacterSet.alphanumerics
+            .union(CharacterSet(charactersIn: "-._~"))
+        let encoded = key.addingPercentEncoding(
+            withAllowedCharacters: allowed) ?? key
+        return "c2v-asset://a/\(encoded)"
+    }
+
+    private static func makeAssetDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "code2video-assets-\(UUID().uuidString.prefix(8).lowercased())")
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
 
     static func importZip(url: URL) throws -> ImportedProject {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -129,6 +170,18 @@ enum ProjectImporter {
 
         var manifest: [String: String] = [:]
         var assets: [String: String] = [:]
+        var assetFiles: [String: C2VAssetFile] = [:]
+        var assetDir: URL?
+        var assetSeq = 0
+        var embeddedBytes = 0
+    /// Aset besar di disk berkunci sama seperti `assets`; nilai
+    /// `assets` untuk kunci ini adalah URL c2v-asset://, bukan data
+    /// URI. Handler skema mencari file dari map ini (bukan dari path
+    /// URL, jadi tidak ada path traversal).
+    var assetFiles: [String: C2VAssetFile] = [:]
+    /// Folder tmp aset disk proyek ini (dibersihkan saat proyek
+    /// diganti / tmp lama >24 jam).
+    var assetDir: URL?
         var audioCandidates: [(name: String, rel: String, entry: ZipEntry)] = []
         let sourceExts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".json",
                           ".css", ".scss", ".sass", ".less", ".svg"]
@@ -155,7 +208,7 @@ enum ProjectImporter {
         // bukan __assets: jangan embed data URI raksasa yang tak dipakai.
         let avExts: Set<String> = [".mp3", ".wav", ".m4a", ".aac", ".ogg",
                                    ".flac", ".mp4", ".webm", ".mov"]
-        let maxAssetBytes = 32 * 1024 * 1024
+        let maxAssetBytes = 96 * 1024 * 1024
 
         var manifestBytes = 0
         var assetsBytes = 0
@@ -195,18 +248,39 @@ enum ProjectImporter {
                 assetsBytes += raw.count
                 guard assetsBytes <= maxAssetsBytes else {
                     throw ProjectImportError.message(
-                        "aset biner proyek terlalu besar (maks total 64 MB); kompres gambar/font/audio-nya")
+                        "aset biner proyek terlalu besar (maks total 256 MB); kompres gambar/font/audio-nya")
                 }
-                let uri = "data:\(assetMimes[ext]!);base64,\(raw.base64EncodedString())"
-                // Kunci path penuh selalu: "src/a/logo.png" /
-                // "public/a/logo.png" — dua file bernama sama di
-                // folder berbeda tidak bertabrakan.
-                assets[rel] = uri
-                if rel.hasPrefix("public/") {
-                    // Kunci lama staticFile: nama file + path relatif
-                    // tanpa public/.
-                    assets[(rel as NSString).lastPathComponent] = uri
-                    assets[String(rel.dropFirst("public/".count))] = uri
+                // Kecil = data URI lama. Besar = file di disk +
+                // URL skema per kunci (handler memetakan kunci ->
+                // file yang sama; shell hanya berisi URL pendek,
+                // bukan base64 yang terduplikasi di 3 kunci).
+                let keys = rel.hasPrefix("public/")
+                    ? [rel, (rel as NSString).lastPathComponent,
+                       String(rel.dropFirst("public/".count))]
+                    : [rel]
+                // Data URI tidak diduplikasi ke kunci basename:
+                // __assetValue sudah fallback basename unik, dan
+                // duplikasi base64 di JSON shell itu kelas OOM ini.
+                let embedKeys = rel.hasPrefix("public/")
+                    ? [rel, String(rel.dropFirst("public/".count))]
+                    : [rel]
+                if raw.count <= embedAssetMaxBytes
+                    && embeddedBytes + raw.count <= embedAssetsBudgetBytes {
+                    embeddedBytes += raw.count
+                    let uri = "data:\(assetMimes[ext]!);base64,\(raw.base64EncodedString())"
+                    for key in embedKeys { assets[key] = uri }
+                } else {
+                    if assetDir == nil { assetDir = try makeAssetDir() }
+                    assetSeq += 1
+                    let fileURL = assetDir!.appendingPathComponent(
+                        "\(assetSeq)\(ext)")
+                    try raw.write(to: fileURL)
+                    let file = C2VAssetFile(url: fileURL,
+                                            mime: assetMimes[ext]!)
+                    for key in keys {
+                        assets[key] = assetURLString(key: key)
+                        assetFiles[key] = file
+                    }
                 }
             }
         }
@@ -229,11 +303,15 @@ enum ProjectImporter {
         let manifestJSON = String(decoding: manifestData, as: UTF8.self)
         let bundle = manifestJSON.withCString { String(cString: c2v_bundle_project($0)) }
         if bundle.hasPrefix("ERR:") {
+            if let assetDir {
+                try? FileManager.default.removeItem(at: assetDir)
+            }
             throw ProjectImportError.message(String(bundle.dropFirst(4)))
         }
         return ImportedProject(name: projectName, bundleJS: bundle,
                                audioURL: audioURL, audioName: audioName,
-                               assets: assets)
+                               assets: assets, assetFiles: assetFiles,
+                               assetDir: assetDir)
     }
 
     /// Format mesin: video.json + scripts/mesin.js (+ assets/three.min.js,
@@ -280,10 +358,25 @@ enum ProjectImporter {
             // Pakai vendor three bawaan app lewat penanda shell.
             vendorMarker = "/*c2v-three*/"
         }
-        var fontB64 = "null"
+        // Font/VO mesin ke disk + URL skema (fetch di shim), bukan
+        // base64 di bundle: VO panjang = salinan base64 besar di
+        // tiap webview (preview + render).
+        var assetFiles: [String: C2VAssetFile] = [:]
+        var assetDir: URL?
+        func storeMesinAsset(key: String, ext: String, mime: String,
+                             raw: Data) throws -> String {
+            if assetDir == nil { assetDir = try makeAssetDir() }
+            let fileURL = assetDir!.appendingPathComponent(
+                "\(assetFiles.count + 1)\(ext)")
+            try raw.write(to: fileURL)
+            assetFiles[key] = C2VAssetFile(url: fileURL, mime: mime)
+            return "\"" + assetURLString(key: key) + "\""
+        }
+        var fontURL = "null"
         if let fontEntry = entry("assets/font.ttf") {
-            fontB64 = "\"" + (try extract(entry: fontEntry, from: data))
-                .base64EncodedString() + "\""
+            fontURL = try storeMesinAsset(
+                key: "__mesin/font.ttf", ext: ".ttf", mime: "font/ttf",
+                raw: try extract(entry: fontEntry, from: data))
         }
         // VO: vo.mp3 di akar proyek, cadangan audio.mp3 / mp3 pertama.
         let voEntry = entry("vo.mp3") ?? entry("audio.mp3") ?? entries.first {
@@ -292,10 +385,12 @@ enum ProjectImporter {
         }
         var audioURL: URL?
         var audioName: String?
-        var voB64 = "null"
+        var voURL = "null"
         if let voEntry {
             let raw = try extract(entry: voEntry, from: data)
-            voB64 = "\"" + raw.base64EncodedString() + "\""
+            voURL = try storeMesinAsset(
+                key: "__mesin/vo.mp3", ext: ".mp3", mime: "audio/mpeg",
+                raw: raw)
             let tmp = c2vTmpURL(stem: "vo", ext: "mp3")
             try raw.write(to: tmp)
             audioURL = tmp
@@ -310,14 +405,15 @@ enum ProjectImporter {
         let threeAlias = "if(window.__THREE&&!window.THREE)window.THREE=window.__THREE;"
             + "if(window.THREE&&!window.__THREE)window.__THREE=window.THREE;\n"
         let bundle = vendorMarker
-            + "window.__mesinSpec=\(specJSON);window.__mesinVoB64=\(voB64);"
-            + "window.__mesinFontB64=\(fontB64);\n"
+            + "window.__mesinSpec=\(specJSON);window.__mesinVoUrl=\(voURL);"
+            + "window.__mesinFontUrl=\(fontURL);\n"
             + threeJS + threeAlias + mesinJS + "\n" + shim
         let projectName = prefix.split(separator: "/").last.map(String.init)
             ?? url.deletingPathExtension().lastPathComponent
         return ImportedProject(name: projectName, bundleJS: bundle,
                                audioURL: audioURL, audioName: audioName,
-                               assets: [:], isMesin: true)
+                               assets: [:], assetFiles: assetFiles,
+                               assetDir: assetDir, isMesin: true)
     }
 
     /// Ekstrak satu entry: stored disalin, deflate di-inflate.

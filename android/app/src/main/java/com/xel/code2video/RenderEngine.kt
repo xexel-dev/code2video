@@ -61,6 +61,7 @@ object RenderEngine {
             ShellHtml.shell(context, project.bundleJS, project.assets)
         }
         return withContext(Dispatchers.Main) {
+            engine.assetFiles = project.assetFiles
             engine.load(html)
             waitReady(engine)
             val result = engine.eval(RustBridge.projectConfigJs())
@@ -263,6 +264,7 @@ object RenderEngine {
             projectCapture = true,
             mapCaptureError = { text, _ -> ProjectImporter.stripErrPrefix(text) },
             mode = mode,
+            assetFiles = project.assetFiles,
             onEngineReady = { engine -> fetchMixIfNeeded(context, engine, project) },
             progressScale = if (project.audioFile == null && !project.isMesin) 1f else 0.95f,
             initialStatus = "Menyiapkan proyek…",
@@ -423,6 +425,7 @@ object RenderEngine {
         // True = capture proyek lewat __captureAsync + poll hasil
         // (menunggu delayRender); false = capture sinkron mode Kode.
         projectCapture: Boolean = false,
+        assetFiles: Map<String, C2VAssetFile> = emptyMap(),
         mapCaptureError: (String, Int) -> String,
         mode: RenderMode,
         onEngineReady: (suspend (WebEngine) -> Unit)? = null,
@@ -441,7 +444,10 @@ object RenderEngine {
         reportProgress(onProgress, 0f, initialStatus)
         val engine = withContext(Dispatchers.Main) {
             WebEngine(context, hardwareLayer = mode != RenderMode.STANDARD)
-                .apply { resize(width, height) }
+                .apply {
+                    resize(width, height)
+                    this.assetFiles = assetFiles
+                }
         }
         var encoder: H264Encoder? = null
         try {
@@ -621,7 +627,10 @@ object RenderEngine {
         // decode gagal, OOM) membiarkannya false supaya percobaan
         // berikutnya (load/render) mengambil ulang, bukan selamanya
         // memakai VO polos.
-        val total = engine.eval("window.__mixWavB64?window.__mixWavB64.length:0")
+        val total = engine.eval(
+            "(window.__mixWavB64||(window.__makeMix&&window.__makeMix())," +
+                "window.__mixWavB64?window.__mixWavB64.length:0)",
+        )
             ?.toIntOrNull() ?: return
         if (total <= 0 || total > MAX_MIX_B64_CHARS) return
         val sb = StringBuilder(total)
@@ -632,6 +641,8 @@ object RenderEngine {
             sb.append(chunk)
             offset += chunk.length
         }
+        // String mix di halaman dilepas setelah diambil.
+        runCatching { engine.eval("window.__mixWavB64=null") }
         if (sb.length != total) return
         val wav = try {
             Base64.decode(sb.toString(), Base64.DEFAULT)
@@ -744,6 +755,17 @@ object RenderEngine {
             name.startsWith("c2v-") ||
                 (name.startsWith("code2video-") && name.endsWith(".mp4"))
         }
+        // Folder aset disk proyek lama (c2v-assets-*): sweep di atas
+        // hanya file; folder tua dihapus rekursif.
+        try {
+            context.cacheDir.listFiles()?.forEach { dir ->
+                if (dir.isDirectory && dir.name.startsWith("c2v-assets-") &&
+                    dir.lastModified() < cutoff
+                ) {
+                    dir.deleteRecursively()
+                }
+            }
+        } catch (ignored: Exception) { }
     }
 
     /**

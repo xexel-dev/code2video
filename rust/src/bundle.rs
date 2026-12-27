@@ -46,9 +46,20 @@ function __errText(e){var m=(e&&e.message)||String(e);var st=e&&e.stack?String(e
 window.__errText=__errText;
 window.__assetImages={};
 try{Object.keys(window.__assets).forEach(function(k){
-  if(String(window.__assets[k]).indexOf('data:image')!==0)return;
-  var im=new Image();im.src=window.__assets[k];window.__assetImages[k]=im;
-  window.__assetImages[window.__assets[k]]=im;});}catch(e){}
+  var v=String(window.__assets[k]);
+  // Aset kecil = data URI; aset besar = URL skema app (c2v-asset://
+  // iOS / https://c2v-assets.local/ Android) disajikan dari disk,
+  // bukan base64 di halaman (OOM web process). Gambar skema wajib
+  // crossOrigin anonymous + header CORS dari handler supaya canvas
+  // tidak tainted saat capture.
+  var isImg=v.indexOf('data:image')===0||
+    (/^(c2v-asset:|https:\/\/c2v-assets\.local\/)/.test(v)&&
+     /\.(png|jpe?g|gif|webp|svg|avif|ico)(\?|$)/i.test(k));
+  if(!isImg)return;
+  var im=new Image();
+  if(v.indexOf('data:')!==0)im.crossOrigin='anonymous';
+  im.src=v;window.__assetImages[k]=im;
+  window.__assetImages[v]=im;});}catch(e){}
 // FontFace url(font.ttf) relatif gagal di halaman app (about:blank):
 // alihkan ke aset public/ tertanam (data URI) bila ada.
 try{if(window.FontFace&&!window.__c2vFontPatched){window.__c2vFontPatched=true;
@@ -56,7 +67,7 @@ try{if(window.FontFace&&!window.__c2vFontPatched){window.__c2vFontPatched=true;
   window.FontFace=function(family,source,desc){
     if(typeof source==='string'){
       var m=source.match(/url\(['"]?([^'")]+)['"]?\)/);
-      if(m&&m[1].indexOf('data:')!==0){
+      if(m&&m[1].indexOf('data:')!==0&&m[1].indexOf('c2v-asset:')!==0&&m[1].indexOf('https://c2v-assets.local/')!==0){
         var a=window.__assets||{},base=m[1].split('/').pop();
         var uri=a[m[1]]||a[base];
         if(uri)source='url('+uri+')';
@@ -306,6 +317,11 @@ function __render(node,path){
     if(!el){el=document.createElement('canvas');el.id='c2v-canvas';}
   }else{
     el=document.createElement(tag);
+  }
+  if((tag==='img'||tag==='video')&&typeof props.src==='string'&&
+     /^(c2v-asset:|https:\/\/c2v-assets\.local\/)/.test(props.src)&&
+     props.crossOrigin===undefined){
+    try{el.crossOrigin='anonymous';}catch(e){}
   }
   for(var key in props){
     if(key==='children'||key==='key')continue;

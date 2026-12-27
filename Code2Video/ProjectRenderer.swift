@@ -55,6 +55,10 @@ final class ProjectEngine: ObservableObject {
     private var mixFetchInFlight = false
     private var previewInFlight = false
     private var pendingPreviewFrame: Int?
+    /// Handler skema c2v-asset:// bersama preview+render; map file
+    /// diganti per proyek yang dimuat.
+    private let assetHandler = C2VAssetSchemeHandler()
+    private var lastPreviewFrame = 0
     private(set) var project: ImportedProject?
 
     func cancel() { cancelRequested = true }
@@ -160,6 +164,10 @@ final class ProjectEngine: ObservableObject {
         previewProcessTerminated = false
         defer { isLoading = false }
         c2vCleanupOldTmpFiles()
+        if let oldDir = self.project?.assetDir, oldDir != project.assetDir {
+            try? FileManager.default.removeItem(at: oldDir)
+        }
+        assetHandler.files = project.assetFiles
         self.project = project
         config = nil
         // Peringatan audio proyek sebelumnya jangan ikut tampil di
@@ -217,6 +225,7 @@ final class ProjectEngine: ObservableObject {
         guard !isRendering, let wv = webView else { return }
         let maxFrame = max((config?.durationInFrames ?? 1) - 1, 0)
         let clamped = min(max(frame, 0), maxFrame)
+        lastPreviewFrame = clamped
         if previewInFlight {
             pendingPreviewFrame = clamped
             return
@@ -389,7 +398,59 @@ final class ProjectEngine: ObservableObject {
         }
     }
 
+    /// Render dengan preview dilepas dulu: dua webview memuat bundle
+    /// + model yang sama (preview balap jalan, render webview kedua
+    /// OOM di iPhone 12). Preview dimuat ulang sesudah render
+    /// (sukses/gagal/batal) ke frame scrub terakhir.
     func render() async throws -> URL {
+        guard !isRendering, !isLoading else {
+            throw RenderError.writerFailed(
+                isRendering ? "render lain masih berjalan" : "proyek masih dimuat")
+        }
+        let hadPreview = webView != nil
+        if hadPreview {
+            webView?.stopLoading()
+            webView = nil
+            previewDelegate = nil
+        }
+        do {
+            let url = try await renderInternal()
+            if hadPreview { await restorePreview() }
+            return url
+        } catch {
+            if hadPreview { await restorePreview() }
+            throw error
+        }
+    }
+
+    /// Muat ulang webview preview proyek aktif (sesudah render).
+    /// Gagal = preview kosong, hasil render tidak digagalkan;
+    /// muat ulang proyek untuk memulihkannya.
+    private func restorePreview() async {
+        guard let project, config != nil, webView == nil else { return }
+        // Batal render yang baru selesai tidak boleh mengabort
+        // pemulihan preview ini.
+        cancelRequested = false
+        previewProcessTerminated = false
+        let wv = await makeWebView(width: 1080, height: 1920)
+        do {
+            previewDelegate = try await c2vLoadHTML(
+                Self.shellHTML(bundleJS: project.bundleJS,
+                               assets: project.assets),
+                in: wv, abort: abort,
+                onTerminate: { [weak self] in
+                    self?.previewProcessTerminated = true
+                })
+            try await waitReady(wv)
+            webView = wv
+            _ = try? await preview(frame: lastPreviewFrame)
+        } catch {
+            webView = nil
+            previewDelegate = nil
+        }
+    }
+
+    private func renderInternal() async throws -> URL {
         guard !isRendering, !isLoading else {
             throw RenderError.writerFailed(
                 isRendering ? "render lain masih berjalan" : "proyek masih dimuat")
@@ -757,7 +818,7 @@ final class ProjectEngine: ObservableObject {
         mixFetchInFlight = true
         defer { mixFetchInFlight = false }
         guard let lenResult = try? await evaluate(
-                wv, "window.__mixWavB64?window.__mixWavB64.length:0",
+                wv, "(window.__mixWavB64||(window.__makeMix&&window.__makeMix()),window.__mixWavB64?window.__mixWavB64.length:0)",
                 timeout: 15, label: "ambil mix audio"),
               let total = (lenResult as? NSNumber)?.intValue else { return }
         if total == 0 {
@@ -781,6 +842,10 @@ final class ProjectEngine: ObservableObject {
             b64 += text
             offset += text.count
         }
+        // String mix di halaman dilepas: puluhan MB untuk durasi
+        // panjang, tidak dibutuhkan lagi setelah diambil.
+        _ = try? await evaluate(wv, "window.__mixWavB64=null",
+                                timeout: 5, label: "bersihkan mix audio")
         guard let wav = Data(base64Encoded: b64), wav.count > 44 else { return }
         let tmp = c2vTmpURL(stem: "mix", ext: "wav")
         guard (try? wav.write(to: tmp)) != nil else { return }
@@ -796,6 +861,7 @@ final class ProjectEngine: ObservableObject {
         let frame = CGRect(x: 0, y: 0, width: 360,
                            height: max(120, Double(height) * scale))
         let config = await C2VWebPolicy.shared.secureConfiguration()
+        config.setURLSchemeHandler(assetHandler, forURLScheme: "c2v-asset")
         let wv = WKWebView(frame: frame, configuration: config)
         wv.isOpaque = true
         wv.backgroundColor = .black
