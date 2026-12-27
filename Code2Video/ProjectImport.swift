@@ -174,14 +174,6 @@ enum ProjectImporter {
         var assetDir: URL?
         var assetSeq = 0
         var embeddedBytes = 0
-    /// Aset besar di disk berkunci sama seperti `assets`; nilai
-    /// `assets` untuk kunci ini adalah URL c2v-asset://, bukan data
-    /// URI. Handler skema mencari file dari map ini (bukan dari path
-    /// URL, jadi tidak ada path traversal).
-    var assetFiles: [String: C2VAssetFile] = [:]
-    /// Folder tmp aset disk proyek ini (dibersihkan saat proyek
-    /// diganti / tmp lama >24 jam).
-    var assetDir: URL?
         var audioCandidates: [(name: String, rel: String, entry: ZipEntry)] = []
         let sourceExts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".json",
                           ".css", ".scss", ".sass", ".less", ".svg"]
