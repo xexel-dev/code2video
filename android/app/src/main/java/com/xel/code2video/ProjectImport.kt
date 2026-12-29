@@ -93,6 +93,13 @@ object ProjectImporter {
     fun assetUrl(key: String): String =
         "https://c2v-assets.local/" +
             URLEncoder.encode(key, "UTF-8").replace("+", "%20")
+
+    /** URL intercept path-preserving aset public/ supaya URL
+     * relatif di player.html (./vendor/...) ter-resolve. */
+    fun publicAssetUrl(relPublic: String): String =
+        "https://c2v-assets.local/" + relPublic.split('/').joinToString("/") {
+            URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+        }
     /** Total semua entry terekstrak dalam satu impor. */
     private const val MAX_TOTAL_EXTRACTED_BYTES = 192L * 1024 * 1024
 
@@ -153,6 +160,16 @@ object ProjectImporter {
         ".mp4" to "video/mp4", ".webm" to "video/webm",
         ".mov" to "video/quicktime",
         ".glb" to "model/gltf-binary", ".gltf" to "model/gltf+json",
+        // Aset web public/ (player.html + vendor): dulu dibuang.
+        ".html" to "text/html", ".htm" to "text/html",
+        ".js" to "text/javascript", ".mjs" to "text/javascript",
+        ".css" to "text/css", ".json" to "application/json",
+        ".txt" to "text/plain", ".xml" to "application/xml",
+        ".wasm" to "application/wasm",
+    )
+    private val webExts = setOf(
+        ".html", ".htm", ".js", ".mjs", ".css", ".json",
+        ".txt", ".xml", ".wasm",
     )
     // Audio/video public/ ditangani native (mux/placeholder), bukan
     // __assets: jangan embed data URI raksasa yang tak dipakai.
@@ -264,6 +281,13 @@ object ProjectImporter {
         var assetSeq = 0
         var embeddedBytes = 0
         val audioCandidates = mutableListOf<AudioCandidate>()
+        // Proyek ber-HTML public: semua aset public ke disk+URL
+        // path (referensi relatif iframe); tanpa HTML tak berubah.
+        val hasPublicHtml = entries.any {
+            it.name.startsWith(prefix + "public/") &&
+                (it.name.lowercase().endsWith(".html") ||
+                    it.name.lowercase().endsWith(".htm"))
+        }
 
         for (entry in entries) {
             if (!entry.name.startsWith(prefix) || entry.name.endsWith("/")) continue
@@ -282,7 +306,7 @@ object ProjectImporter {
                 audioExts.any { lower.endsWith(it) }
             val assetExt = assetMimes.keys.firstOrNull { lower.endsWith(it) }
             val isAsset = assetExt != null &&
-                (rel.startsWith("src/") ||
+                ((rel.startsWith("src/") && assetExt !in webExts) ||
                     (rel.startsWith("public/") && assetExt !in avExts))
             if (!isSource && !isAudio && !isAsset) continue
             if (isAudio) {
@@ -301,7 +325,7 @@ object ProjectImporter {
                 entry, data, budget,
                 if (isSource) MAX_SOURCE_BYTES else MAX_ASSET_BYTES,
             )
-            if (isSource) {
+            if (isSource && !rel.startsWith("public/")) {
                 manifest.put(rel, String(raw, Charsets.UTF_8))
             }
             if (isAsset && assetExt != null && raw.size <= MAX_ASSET_BYTES) {
@@ -314,7 +338,9 @@ object ProjectImporter {
                 } else {
                     listOf(rel)
                 }
-                if (raw.size <= EMBED_ASSET_MAX_BYTES &&
+                val forceDisk = rel.startsWith("public/") &&
+                    (hasPublicHtml || assetExt in webExts)
+                if (!forceDisk && raw.size <= EMBED_ASSET_MAX_BYTES &&
                     embeddedBytes + raw.size <= EMBED_ASSETS_BUDGET_BYTES
                 ) {
                     embeddedBytes += raw.size
@@ -337,8 +363,13 @@ object ProjectImporter {
                     val file = File(dir, "$assetSeq$assetExt")
                     file.writeBytes(raw)
                     val assetFile = C2VAssetFile(file, assetMimes[assetExt]!!)
+                    val diskUrl = if (rel.startsWith("public/")) {
+                        publicAssetUrl(rel.substring("public/".length))
+                    } else {
+                        null
+                    }
                     for (key in keys) {
-                        assets[key] = assetUrl(key)
+                        assets[key] = diskUrl ?: assetUrl(key)
                         assetFiles[key] = assetFile
                     }
                 }

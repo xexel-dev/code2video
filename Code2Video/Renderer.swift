@@ -142,7 +142,10 @@ func c2vLoadHTML(_ html: String, in wv: WKWebView, timeout: TimeInterval = 60,
                     },
                     abort: abort,
                     onAbort: { wv.stopLoading() })
-        wv.loadHTMLString(html, baseURL: nil)
+        // Base URL skema aset: origin shell = c2v-asset://a, sama
+        // dengan iframe player.html, jadi contentWindow-nya bisa
+        // diakses (about:blank = cross-origin, READY tak terbaca).
+        wv.loadHTMLString(html, baseURL: URL(string: "c2v-asset://a/"))
     }
     return delegate
 }
@@ -156,6 +159,13 @@ func c2vNavigationAllowed(_ action: WKNavigationAction) -> Bool {
     if scheme == nil || scheme == "about" { return true }
     let isMainFrame = action.targetFrame?.isMainFrame ?? true
     if !isMainFrame && (scheme == "data" || scheme == "blob") { return true }
+    // Aset proyek dari disk: subframe (iframe player.html) bebas,
+    // main-frame hanya shell itu sendiri (path "/").
+    if scheme == "c2v-asset" {
+        if !isMainFrame { return true }
+        let path = action.request.url?.path ?? ""
+        return path.isEmpty || path == "/"
+    }
     return false
 }
 
@@ -181,7 +191,9 @@ final class C2VAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         // "%2F" literal tidak berubah jadi "/" palsu.
         let encodedKey = String(url.path(percentEncoded: true).dropFirst())
         let key = encodedKey.removingPercentEncoding ?? encodedKey
-        guard let file = files[key],
+        // URL path-preserving public (vendor/three.js) berkunci
+        // public-relatif; URL lama berkunci ter-encode penuh.
+        guard let file = files[key] ?? files["public/" + key],
               let handle = try? FileHandle(forReadingFrom: file.url),
               let size = (try? file.url.resourceValues(
                 forKeys: [.fileSizeKey]))?.fileSize else {

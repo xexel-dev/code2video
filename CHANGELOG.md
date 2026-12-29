@@ -5,6 +5,17 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Fix black preview for iframe-player projects (puding-terakhir):
+  public web assets (.html/.js/.mjs/.css/.json/.txt/.xml/.wasm)
+  are no longer dropped at import; they are served from disk with
+  path-preserving asset URLs so relative references inside
+  player.html (vendor three, font) resolve, and the shell loads
+  with the asset origin so the parent can read the iframe window.
+  The JS runtime now reuses DOM elements per render path and
+  honors effect dependency arrays, so an iframe is not reloaded
+  every frame. JSON module `default` is non-enumerable, so
+  JSON.stringify of an imported story no longer throws circular.
+
 - Fix OOM render (iPhone 12, balap-motor): binary assets over 1 MB
   (or past an 8 MB embed budget) are no longer embedded as base64
   data URIs in `window.__assets` — the old shell duplicated each

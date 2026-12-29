@@ -162,7 +162,12 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
                             fail(IllegalStateException(message))
                         },
                     )
-                    webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                    // Base URL = origin aset: iframe player.html same-origin,
+                    // contentWindow bisa diakses parent.
+                    webView.loadDataWithBaseURL(
+                        "https://c2v-assets.local/", html,
+                        "text/html", "utf-8", null,
+                    )
                 }
             }
         } catch (e: TimeoutCancellationException) {
@@ -269,7 +274,7 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
                 "kunci aset tidak valid".byteInputStream(),
             )
         }
-        val asset = assetFiles[key]
+        val asset = assetFiles[key] ?: assetFiles["public/$key"]
         if (asset == null || !asset.file.isFile) {
             return WebResourceResponse(
                 "text/plain", "UTF-8", 404, "Not Found",
@@ -279,7 +284,16 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
         }
         return try {
             WebResourceResponse(
-                asset.mime, null, 200, "OK",
+                asset.mime,
+                if (asset.mime.startsWith("text/") ||
+                    asset.mime == "application/json" ||
+                    asset.mime == "application/xml"
+                ) {
+                    "UTF-8"
+                } else {
+                    null
+                },
+                200, "OK",
                 mapOf(
                     "Access-Control-Allow-Origin" to "*",
                     "Cache-Control" to "no-store",

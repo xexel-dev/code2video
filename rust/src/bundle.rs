@@ -39,7 +39,7 @@ fn member_expr(base: &str, name: &str) -> String {
 const RUNTIME: &str = r#"
 'use strict';
 window.__frame=0;window.__config=null;window.__comp=null;window.__root=null;
-window.__audioSrc=null;window.__hooks={};window.__hookStack=[];window.__effects=[];
+window.__audioSrc=null;window.__hooks={};window.__hookStack=[];window.__effects=[];window.__domCache={};
 window.__seqStack=[];window.__bundleError=window.__bundleError||null;window.__assets=window.__assets||{};
 function __errText(e){var m=(e&&e.message)||String(e);var st=e&&e.stack?String(e.stack).split('\n').slice(0,4).join(' | '):'';
   return m+(st&&st.indexOf(m)<0?' @ '+st:(st?' @ '+st:''));}
@@ -138,6 +138,19 @@ function __dynImportExpr(value){
       '@remotion/google-fonts'].indexOf(value)>=0))
     return __dynImport(value);
   return Promise.reject(new Error('dynamic import non-literal \''+String(value)+'\' tidak bisa di-resolve saat bundle di HP; pakai string literal, mis. import(\'./Lazy\')'));}
+function __effect(fn,deps){
+  // Deps dihormati: [] jalan sekali (iframe player puding tidak
+  // di-load ulang tiap frame), [frame] jalan saat frame berubah.
+  // Tanpa deps = tiap render, perilaku lama.
+  var slot=__hook(function(){return{ran:false,deps:null,cleanup:null};});
+  if(deps&&slot.ran&&slot.deps&&deps.length===slot.deps.length&&
+     deps.every(function(d,i){return d===slot.deps[i];}))return;
+  window.__effects.push(function(){
+    if(slot.cleanup){try{slot.cleanup();}catch(e){}slot.cleanup=null;}
+    slot.ran=true;slot.deps=deps?deps.slice():null;
+    var c=fn();if(typeof c==='function')slot.cleanup=c;
+  });
+}
 function __queueRerender(){
   if(window.__previewFrame===null||window.__rerenderQueued)return;
   if(++window.__continueRerenders>50){
@@ -188,8 +201,8 @@ var React={
       for(var k2 in props)p[k2]=props[k2];
       return __h(el.tag,p,el.children);}
     return el;},
-  useEffect:function(fn){window.__effects.push(fn);},
-  useLayoutEffect:function(fn){window.__effects.push(fn);},
+  useEffect:function(fn,deps){__effect(fn,deps);},
+  useLayoutEffect:function(fn,deps){__effect(fn,deps);},
   useContext:function(ctx){return ctx&&ctx._current!==undefined?ctx._current:null;},
   createContext:function(def){var c={_current:def,Provider:function(p){return p.children;}};
     c.Provider.__c2vKind='provider';c.Provider.__ctx=c;
@@ -316,7 +329,14 @@ function __render(node,path){
     el=document.getElementById('c2v-canvas');
     if(!el){el=document.createElement('canvas');el.id='c2v-canvas';}
   }else{
-    el=document.createElement(tag);
+    // Elemen dipakai ulang per path render: iframe yang dibuat
+    // ulang tiap frame me-reload player.html dan KACAURUS lama
+    // menunjuk dokumen mati (canvas hitam puding-terakhir).
+    window.__domCache=window.__domCache||{};
+    el=window.__domCache[path];
+    if(!el||(el.tagName||'').toLowerCase()!==tag){
+      el=document.createElement(tag);window.__domCache[path]=el;
+    }
   }
   if((tag==='img'||tag==='video')&&typeof props.src==='string'&&
      /^(c2v-asset:|https:\/\/c2v-assets\.local\/)/.test(props.src)&&
@@ -334,18 +354,27 @@ function __render(node,path){
     if(tag==='canvas'&&(key==='width'||key==='height')){
       if(el[key]!==val)el[key]=val;continue;
     }
+    if(key==='src'&&el.getAttribute&&el.getAttribute('src')===String(val))continue;
     try{el.setAttribute(key,val);}catch(e){}
     try{el[key]=val;}catch(e){}
   }
-  while(el.firstChild)el.removeChild(el.firstChild);
+  var renderedKids=[];
   __renderChildren(kids,path).forEach(function(c){
-    (function append(x){
+    (function collect(x){
       if(x===null||x===undefined)return;
-      if(Array.isArray(x)){x.forEach(append);return;}
-      if(typeof x==='string'||typeof x==='number')el.appendChild(document.createTextNode(String(x)));
-      else if(x&&x.nodeType)el.appendChild(x);
+      if(Array.isArray(x)){x.forEach(collect);return;}
+      if(typeof x==='string'||typeof x==='number')renderedKids.push(document.createTextNode(String(x)));
+      else if(x&&x.nodeType)renderedKids.push(x);
     })(c);
   });
+  // Anak elemen identik (iframe/canvas persisten): jangan lepas-
+  // pasang, melepas iframe dari DOM me-reload dokumennya.
+  var sameKids=el.childNodes.length===renderedKids.length&&
+    renderedKids.every(function(c,i){return el.childNodes[i]===c;});
+  if(!sameKids){
+    while(el.firstChild)el.removeChild(el.firstChild);
+    renderedKids.forEach(function(c){el.appendChild(c);});
+  }
   return el;
 }
 function __clamp01(v){return Math.max(0,Math.min(1,v));}
@@ -595,7 +624,9 @@ function __require(id){
     ex=window.THREE;module.exports=ex;
   }
   if(ex&&(typeof ex==='object'||typeof ex==='function')&&ex.default===undefined){
-    try{ex.default=ex;}catch(e){}
+    // Non-enumerable: default=self yang enumerable membuat
+    // JSON.stringify(modul JSON) circular (story.json puding).
+    try{Object.defineProperty(ex,'default',{value:ex});}catch(e){}
   }
   return module.exports;
 }
@@ -1136,8 +1167,11 @@ function __dynImport(id){try{return Promise.resolve(__require(id));}
   if(!window.__comp)throw new Error('Komposisi belum dimuat');
   var el=__render({__vnode:true,tag:window.__comp.component,props:window.__comp.defaultProps||{},children:[]},'comp');
   var root=document.getElementById('root');
-  while(root.firstChild)root.removeChild(root.firstChild);
+  var sameRoot=el&&el.nodeType&&root.childNodes.length===1&&
+    root.firstChild===el;
+  if(!sameRoot)while(root.firstChild)root.removeChild(root.firstChild);
   (function mount(c){
+    if(sameRoot)return;
     if(c===null||c===undefined||c===false)return;
     if(Array.isArray(c)){c.forEach(mount);return;}
     if(typeof c==='string'||typeof c==='number'){root.appendChild(document.createTextNode(String(c)));return;}
@@ -5465,7 +5499,7 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
             let trimmed = src.trim();
             let body = if trimmed.starts_with('{') {
                 // named import dari JSON ikut jalan
-                format!("module.exports=({trimmed});module.exports.default=module.exports;")
+                format!("module.exports=({trimmed});try{{Object.defineProperty(module.exports,'default',{{value:module.exports}});}}catch(e){{}}")
             } else {
                 format!("module.exports.default={trimmed};")
             };
@@ -5692,6 +5726,17 @@ mod tests {
         assert!(js.contains(".x.fillRect"), "{js}");
         assert!(js.contains("Object.defineProperty(exports,'x'"), "{js}");
         assert!(js.contains("module.exports.default=[1,2,3]"), "{js}");
+        // Regresi puding: JSON objek default=self enumerable ->
+        // JSON.stringify(story) circular. Harus non-enumerable.
+        let m2 = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';import story from './story.json';export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={story.duration} fps={24} width={1080} height={1920}/>;"),
+            ("src/story.json", "{\"duration\":1704}"),
+        ]);
+        let js2 = bundle_project(&m2);
+        assert!(!js2.starts_with("ERR:"), "{js2}");
+        assert!(js2.contains("Object.defineProperty(module.exports,'default'"), "{js2}");
+        assert!(!js2.contains("module.exports.default=module.exports"), "{js2}");
     }
 
     #[test]
@@ -5912,7 +5957,7 @@ mod tests {
         // three lokal: vendor three bawaan tidak perlu dimuat
         assert!(!js.starts_with("/*c2v-three*/"), "three lokal tidak boleh memicu vendor: {js}");
         // interop CJS/UMD ada di runtime __require
-        assert!(js.contains("ex.default=ex"), "interop default hilang: {js}");
+        assert!(js.contains("Object.defineProperty(ex,'default'"), "interop default hilang: {js}");
         assert!(js.contains("window.THREE!==prevTHREE"), "fallback global THREE hilang: {js}");
         // pola import aslinya utuh: mesin membaca .default dari three.js
         assert!(js.contains("__require('src/three.js')"), "{js}");

@@ -77,6 +77,21 @@ enum ProjectImporter {
         return "c2v-asset://a/\(encoded)"
     }
 
+    /// URL skema path-preserving untuk aset public/: struktur folder
+    /// dipertahankan (c2v-asset://a/vendor/three.js) supaya URL
+    /// relatif di dalam player.html (./vendor/..., @font-face,
+    /// importmap) ter-resolve ke aset yang sama. Handler memetakan
+    /// path -> kunci public-relatif di map, bukan filesystem.
+    static func publicAssetURLString(relPublic: String) -> String {
+        let allowed = CharacterSet.alphanumerics
+            .union(CharacterSet(charactersIn: "-._~"))
+        let encoded = relPublic.split(separator: "/").map {
+            String($0).addingPercentEncoding(
+                withAllowedCharacters: allowed) ?? String($0)
+        }.joined(separator: "/")
+        return "c2v-asset://a/\(encoded)"
+    }
+
     private static func makeAssetDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent(
@@ -195,7 +210,28 @@ enum ProjectImporter {
             ".mp4": "video/mp4", ".webm": "video/webm",
             ".mov": "video/quicktime",
             ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
+            // Aset web public/ (player.html + vendor three dll.):
+            // dulu dibuang saat impor -> iframe staticFile kosong,
+            // preview hitam. Sekarang disajikan dari disk.
+            ".html": "text/html", ".htm": "text/html",
+            ".js": "text/javascript", ".mjs": "text/javascript",
+            ".css": "text/css", ".json": "application/json",
+            ".txt": "text/plain", ".xml": "application/xml",
+            ".wasm": "application/wasm",
         ]
+        let webExts: Set<String> = [".html", ".htm", ".js", ".mjs",
+                                    ".css", ".json", ".txt", ".xml",
+                                    ".wasm"]
+        // Proyek ber-iframe HTML di public/ mereferensikan aset
+        // lain secara relatif (vendor/font/gambar): semua aset
+        // public/ proyek seperti itu wajib disk + URL path,
+        // data URI tidak punya base untuk URL relatif.
+        // Proyek tanpa HTML public tidak berubah sama sekali.
+        let hasPublicHTML = entries.contains {
+            $0.name.hasPrefix(prefix + "public/")
+                && ($0.name.lowercased().hasSuffix(".html")
+                    || $0.name.lowercased().hasSuffix(".htm"))
+        }
         // Audio/video public/ ditangani native (mux/placeholder),
         // bukan __assets: jangan embed data URI raksasa yang tak dipakai.
         let avExts: Set<String> = [".mp3", ".wav", ".m4a", ".aac", ".ogg",
@@ -216,7 +252,7 @@ enum ProjectImporter {
                 && audioExts.contains(where: { lower.hasSuffix($0) })
             let assetExt = assetMimes.keys.first(where: { lower.hasSuffix($0) })
             let isAsset = assetExt != nil
-                && (rel.hasPrefix("src/")
+                && ((rel.hasPrefix("src/") && !webExts.contains(assetExt!))
                     || (rel.hasPrefix("public/") && !avExts.contains(assetExt!)))
             guard isSource || isAudio || isAsset else { continue }
             if isAudio {
@@ -228,7 +264,7 @@ enum ProjectImporter {
             // menyebut path-nya bila memang diimpor proyek.
             if isAsset && !isSource && entry.size > maxAssetBytes { continue }
             let raw = try extract(entry: entry, from: data)
-            if isSource {
+            if isSource && !rel.hasPrefix("public/") {
                 manifestBytes += raw.count
                 guard manifestBytes <= maxManifestBytes else {
                     throw ProjectImportError.message(
@@ -256,7 +292,9 @@ enum ProjectImporter {
                 let embedKeys = rel.hasPrefix("public/")
                     ? [rel, String(rel.dropFirst("public/".count))]
                     : [rel]
-                if raw.count <= embedAssetMaxBytes
+                let forceDisk = rel.hasPrefix("public/")
+                    && (hasPublicHTML || webExts.contains(ext))
+                if !forceDisk && raw.count <= embedAssetMaxBytes
                     && embeddedBytes + raw.count <= embedAssetsBudgetBytes {
                     embeddedBytes += raw.count
                     let uri = "data:\(assetMimes[ext]!);base64,\(raw.base64EncodedString())"
@@ -269,8 +307,12 @@ enum ProjectImporter {
                     try raw.write(to: fileURL)
                     let file = C2VAssetFile(url: fileURL,
                                             mime: assetMimes[ext]!)
+                    let diskURL = rel.hasPrefix("public/")
+                        ? publicAssetURLString(
+                            relPublic: String(rel.dropFirst("public/".count)))
+                        : nil
                     for key in keys {
-                        assets[key] = assetURLString(key: key)
+                        assets[key] = diskURL ?? assetURLString(key: key)
                         assetFiles[key] = file
                     }
                 }
