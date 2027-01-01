@@ -95,11 +95,29 @@ final class ProjectEngine: ObservableObject {
                                 options: .caseInsensitive)
     }
 
+    /// Penangkap error JS pertama saat shell dimuat, dipasang
+    /// SEBELUM aset/vendor/bundle. SyntaxError di script bundle
+    /// tidak bisa ditangkap try/catch di script yang sama (seluruh
+    /// script gagal parse, __getConfig tidak pernah terdaftar) —
+    /// window.onerror yang menerimanya. Hanya error pertama dan
+    /// hanya sebelum config terbaca (__config terisi) yang disimpan,
+    /// supaya error async benign saat render tidak menggagalkan
+    /// proyek yang sudah jalan. Cerminan di ShellHtml.kt.
+    static let errorCaptureScript = """
+    <script>(function(){window.__bundleError=window.__bundleError||null;\
+    function cap(m){if(!window.__bundleError&&!window.__config&&m)\
+    window.__bundleError=String(m).slice(0,2000);}\
+    window.addEventListener('error',function(e){if(e&&e.message)\
+    cap(e.message+(e.lineno?' (baris '+e.lineno+(e.colno?':'+e.colno:'')+')':''));},true);\
+    window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;\
+    cap('unhandledrejection: '+((r&&r.stack)||r));});})();</script>
+    """
+
     static func shellHTML(bundleJS: String, assets: [String: String] = [:]) -> String {
         let vendorJS = threeVendorJS ?? "window.__vendorMissing=true;"
         let vendor = bundleJS.hasPrefix("/*c2v-three*/")
             ? "<script>try{" + escapeScript(vendorJS)
-                + "}catch(e){window.__bundleError='vendor three: '+(e&&e.stack||e);}</script>"
+                + "}catch(e){window.__bundleError=window.__bundleError||('vendor three: '+(e&&e.stack||e));}</script>"
             : ""
         // JSON aset ditanam di <script>: "<" di-escape jadi < supaya
         // nama file / data URI berisi "</script>" atau "<!--" tidak
@@ -115,9 +133,10 @@ final class ProjectEngine: ObservableObject {
         <style>html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}
         #root{position:absolute;inset:0}canvas{width:100%;height:100%;display:block}</style>
         </head><body><div id="root"></div>
+        \(Self.errorCaptureScript)
         <script>window.__assets=\(assetsJSON);</script>
         \(vendor)
-        <script>try{\(escapeScript(bundleJS))}catch(e){window.__bundleError=String(e&&e.stack||e);}</script>
+        <script>try{\(escapeScript(bundleJS))}catch(e){window.__bundleError=window.__bundleError||String(e&&e.stack||e);}</script>
         </body></html>
         """
     }
@@ -341,6 +360,8 @@ final class ProjectEngine: ObservableObject {
         let startJS = """
         (function(){try{
         if(window.__bundleError)return 'ERR:js:'+window.__bundleError;
+        if(typeof window.__captureAsync!=='function'&&typeof window.__capture!=='function')
+          return 'ERR:js:bundle gagal dimuat: __capture tidak terdaftar (kemungkinan syntax error di bundle/vendor)';
         window.__c2vCaptureResult=null;
         var p=(typeof window.__captureAsync==='function')
           ?window.__captureAsync(\(frame)):window.__capture(\(frame));
@@ -790,7 +811,7 @@ final class ProjectEngine: ObservableObject {
             if let error = abortError() { throw error }
             let result = try await evaluate(
                 wv,
-                "(window.__bundleError?('ERR:'+window.__bundleError):(window.__c2vReady===false?'WAIT':'OK'))",
+                "(window.__bundleError?('ERR:'+window.__bundleError):(window.__c2vReady===false?'WAIT':(typeof window.__getConfig!=='function'?'ERR:bundle gagal dimuat: __getConfig tidak terdaftar dan tidak ada error JS tertangkap (kemungkinan syntax error di bundle/vendor)':'OK')))",
                 timeout: 5, label: "cek kesiapan mesin")
             if let text = result as? String {
                 if text == "OK" { return }

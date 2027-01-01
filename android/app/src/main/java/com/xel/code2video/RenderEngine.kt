@@ -156,6 +156,8 @@ object RenderEngine {
     ): String {
         val startJs = "(function(){try{" +
             "if(window.__bundleError)return 'ERR:js:'+window.__bundleError;" +
+            "if(typeof window.__captureAsync!=='function'&&typeof window.__capture!=='function')" +
+            "return 'ERR:js:bundle gagal dimuat: __capture tidak terdaftar (kemungkinan syntax error di bundle/vendor)';" +
             "window.__c2vCaptureResult=null;" +
             "var p=(typeof window.__captureAsync==='function')" +
             "?window.__captureAsync($frame):window.__capture($frame);" +
@@ -592,7 +594,10 @@ object RenderEngine {
             val result = try {
                 engine.eval(
                     "(window.__bundleError?('ERR:'+window.__bundleError)" +
-                        ":(window.__c2vReady===false?'WAIT':'OK'))"
+                        ":(window.__c2vReady===false?'WAIT'" +
+                        ":(typeof window.__getConfig!=='function'" +
+                        "?'ERR:bundle gagal dimuat: __getConfig tidak terdaftar dan tidak ada error JS tertangkap (kemungkinan syntax error di bundle/vendor)'" +
+                        ":'OK')))"
                 )
             } catch (e: Exception) {
                 return
