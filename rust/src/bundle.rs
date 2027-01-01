@@ -593,7 +593,7 @@ function __require(id){
   if(id.indexOf('three/examples/')===0||id.indexOf('three/addons/')===0){
     var name=id.split('/').pop().replace(/\.js$/,'');
     var ex=window.__THREE_EXAMPLES&&window.__THREE_EXAMPLES[name];
-    if(!ex)throw new Error('Modul three examples \''+name+'\' belum dibundle di app (tersedia: RoomEnvironment, RoundedBoxGeometry, Reflector)');
+    if(!ex)throw new Error('Modul three examples \''+name+'\' belum dibundle di app (tersedia: RoomEnvironment, RoundedBoxGeometry, Reflector, GLTFLoader, EffectComposer, RenderPass, UnrealBloomPass, OutputPass, ShaderPass, MaskPass)');
     var mod={};mod[name]=ex;mod.default=ex;return mod;
   }
   if(id==='@react-three/fiber')return Fiber;
@@ -2797,6 +2797,7 @@ struct ClassFrame {
     decorators: Vec<String>,
     member_apps: Vec<String>,
     wrapped: bool,
+    declaration: bool,
 }
 
 struct PendingClass {
@@ -2805,6 +2806,7 @@ struct PendingClass {
     decorators: Vec<String>,
     wrapped: bool,
     insert_name: bool,
+    declaration: bool,
 }
 
 /// Nama + posisi '{' badan class; sc tepat setelah kata `class`.
@@ -2960,6 +2962,7 @@ fn prepare_class(
         decorators,
         wrapped,
         insert_name,
+        declaration: decl_from_decorator,
     }), prefix))
 }
 
@@ -3044,6 +3047,10 @@ fn transform_into_inner(
     let mut pending_async_fn = false;
     let mut pending_async_method = false;
     let mut next_paren_is_for_await = false;
+    // Deklarasi variabel aktif (paren, bracket, brace_len) untuk
+    // anotasi declarator kedua dst: const a=1, foo:any=null;
+    let mut var_decl_depths: Vec<(i32, i32, usize)> = Vec::new();
+    let mut next_declarator = false;
     let _ = top_level;
     while let Some(c) = sc.peek() {
         if stop_at_brace && c == '}' && depth_brace == 0 {
@@ -3391,6 +3398,7 @@ fn transform_into_inner(
                 prev_ident.clear();
             }
             '{' => {
+                next_declarator = false;
                 depth_brace += 1;
                 let class_idx = pending_classes.iter()
                     .position(|pc| pc.body_pos == Some(sc.pos));
@@ -3402,6 +3410,7 @@ fn transform_into_inner(
                         decorators: pc.decorators,
                         member_apps: Vec::new(),
                         wrapped: pc.wrapped,
+                        declaration: pc.declaration,
                     }));
                     pending_class = !pending_classes.is_empty();
                     class_extends = false;
@@ -3455,6 +3464,12 @@ fn transform_into_inner(
                         out.push_str(&format!(
                             "return __decorateClass([{}],{});}})()",
                             frame.decorators.join(","), frame.return_name));
+                        // Deklarasi: `let C=(function(){...})()` wajib
+                        // ditutup ';' — tanpa itu statement berikutnya
+                        // di baris sama (`const ...`) SyntaxError.
+                        if frame.declaration {
+                            out.push(';');
+                        }
                     } else {
                         for app in &frame.member_apps {
                             out.push_str(app);
@@ -3474,6 +3489,20 @@ fn transform_into_inner(
             }
             _ if is_ident_start(c) => {
                 let ident = sc.read_ident();
+                let is_declarator = next_declarator;
+                next_declarator = false;
+                if matches!(ident.as_str(), "const" | "let" | "var")
+                    && prev_sig != Some('.')
+                    && !brace_is_class.last().copied().unwrap_or(false)
+                {
+                    let mut look = Scanner { chars: sc.chars.clone(), pos: sc.pos };
+                    look.skip_ws_comments();
+                    if look.peek().map(is_ident_start).unwrap_or(false)
+                        || matches!(look.peek(), Some('{') | Some('['))
+                    {
+                        var_decl_depths.push((paren_depth, bracket_depth, brace_is_fn.len()));
+                    }
+                }
                 // Signature overload fungsi TS di posisi statement:
                 // [async] function[*] nama<T>(...): Type; -> buang
                 // utuh (implementasinya menyusul). Tanpa ini sisa
@@ -3947,8 +3976,11 @@ fn transform_into_inner(
                         sc.pos = save;
                     }
                 }
-                // Anotasi variabel: const x: Type = ...
-                if matches!(prev_ident.as_str(), "const" | "let" | "var") {
+                // Anotasi variabel: const x: Type = ...,
+                // termasuk declarator kedua dst (const a=1, b:T=2)
+                if matches!(prev_ident.as_str(), "const" | "let" | "var")
+                    || is_declarator
+                {
                     let save = sc.pos;
                     sc.skip_ws_comments();
                     if matches!(sc.peek(), Some('!') | Some('?'))
@@ -4175,6 +4207,32 @@ fn transform_into_inner(
                     pending_async_fn = false;
                     pending_async_method = false;
                 }
+                // Koma di kedalaman deklarasi = declarator berikut;
+                // ';' di kedalaman itu mengakhiri deklarasi.
+                if c == ',' || c == ';' {
+                    if let Some(&(p, b, bl)) = var_decl_depths.last() {
+                        if paren_depth == p && bracket_depth == b
+                            && brace_is_fn.len() == bl
+                        {
+                            if c == ',' {
+                                next_declarator = true;
+                            } else {
+                                var_decl_depths.pop();
+                            }
+                        }
+                    }
+                }
+                // Deklarasi for(...) tanpa ';' berakhir saat kurung/
+                // bloknya tertutup di bawah kedalaman deklarasi.
+                while var_decl_depths.last().map(|&(p, b, bl)| {
+                    paren_depth < p || bracket_depth < b
+                        || brace_is_fn.len() < bl
+                }).unwrap_or(false) {
+                    var_decl_depths.pop();
+                }
+                if c == '[' {
+                    next_declarator = false;
+                }
                 out.push(c);
                 sc.bump();
                 if !c.is_whitespace() {
@@ -4263,10 +4321,19 @@ fn skip_balanced_angle(sc: &mut Scanner) -> bool {
         return false;
     }
     let mut depth = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
     while let Some(c) = sc.peek() {
         match c {
-            '<' => depth += 1,
-            '>' => {
+            '<' if paren == 0 && brace == 0 => depth += 1,
+            '>' if paren == 0 && brace == 0 => {
+                // `=>` tipe fungsi: useState<() => void> — '>' arrow
+                // bukan penutup generik.
+                if sc.pos > 0 && sc.chars[sc.pos - 1] == '=' {
+                    sc.bump();
+                    continue;
+                }
                 depth -= 1;
                 sc.bump();
                 if depth == 0 {
@@ -4278,10 +4345,27 @@ fn skip_balanced_angle(sc: &mut Scanner) -> bool {
                 copy_string_like(sc);
                 continue;
             }
-            // Isi generik tidak mengandung kurung/blok/arrow;
-            // kalau ada, ini perbandingan a < b > c biasa.
-            ';' | '(' | ')' if depth > 0 => return false,
-            '=' if sc.peek_at(1) == Some('>') => return false,
+            // Tipe fungsi/objek di dalam generik sah:
+            // useState<null | ((t: number) => void)>,
+            // foo<{a: number}>, bar<[string, number]>.
+            // Kurung harus seimbang; penutup tak berpasangan atau
+            // ';' di level generik berarti perbandingan biasa.
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 { return false; }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 { return false; }
+            }
+            '{' => brace += 1,
+            '}' => {
+                brace -= 1;
+                if brace < 0 { return false; }
+            }
+            ';' if paren == 0 && brace == 0 => return false,
             '.' if sc.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false) => return false,
             _ => {}
         }
@@ -6200,6 +6284,30 @@ mod tests {
             let err = transform_code(src, true, &HashMap::new()).unwrap_err();
             assert!(err.contains(needle), "{src}: {err}");
         }
+    }
+
+    #[test]
+    fn generic_function_type_multi_declarator_decorator_semicolon() {
+        // motor-bengkel: useState<null | ((t: number) => void)>
+        let js = transform_code(
+            "const [draw, setDraw] = useState<null | ((t: number) => void)>(null);\
+             const a = 1, foo: any = null, bar: number = 2;\
+             function dec(c){return c;} @dec class C2{} const sesudah = 3;",
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(js.contains("useState(null)"), "{js}");
+        assert!(!js.contains("foo:") && !js.contains("bar:"), "{js}");
+        assert!(js.contains("})(); const sesudah"), "{js}");
+        // Perbandingan biasa tidak ikut ter-strip.
+        let js2 = transform_code(
+            "const x = a < b > c; const y = foo(a < b, c > d);",
+            true,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(js2.contains("a < b > c"), "{js2}");
     }
 
     #[test]

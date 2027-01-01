@@ -5,6 +5,18 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Fix motor-bengkel SyntaxError "Unexpected token ')'": generic
+  call type arguments containing a function type
+  (`useState<null | ((t: number) => void)>(null)`) are now stripped
+  — balanced parens/brackets/braces and `=>` are allowed inside
+  `<...>` instead of rejecting the whole generic. Also fixed:
+  type annotations on second-and-later declarators
+  (`const a = 1, foo: any = null`), and decorated class
+  declarations now end their IIFE with `;` so a following statement
+  on the same line parses. The three vendor now also bundles
+  GLTFLoader and the postprocessing passes (EffectComposer,
+  RenderPass, UnrealBloomPass, OutputPass, ShaderPass, MaskPass),
+  which motor-bengkel imports from `three/examples/...`.
 - Show the real first JS error when a bundle crashes at load
   (motor-bengkel 31 MB): the shell now installs
   `window.onerror`/`unhandledrejection` capture before assets,
