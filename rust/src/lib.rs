@@ -265,15 +265,27 @@ pub extern "C" fn c2v_bundle_project(manifest: *const c_char) -> *const c_char {
 }
 
 /// JS untuk membaca config komposisi: JSON atau "ERR:...".
+/// Defensif: bundle yang gagal parse (syntax error) tidak pernah
+/// mendaftarkan __getConfig — tampilkan error JS pertama yang
+/// ditangkap shell (window.__bundleError), bukan TypeError
+/// "__getConfig is not a function" yang menyesatkan.
 #[no_mangle]
 pub extern "C" fn c2v_project_config_js() -> *const c_char {
-    store(&PROJECT_JS, "window.__getConfig()".into())
+    store(&PROJECT_JS, "(function(){try{\
+        if(window.__bundleError)return 'ERR:js:'+window.__bundleError;\
+        if(typeof window.__getConfig!=='function')return 'ERR:js:bundle gagal dimuat: __getConfig tidak terdaftar dan tidak ada error JS tertangkap (kemungkinan syntax error di bundle/vendor)';\
+        return window.__getConfig();\
+        }catch(e){return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()".into())
 }
 
 /// JS capture satu frame proyek: dataURL JPEG (composite) atau "ERR:...".
 #[no_mangle]
 pub extern "C" fn c2v_project_capture_js(frame: c_uint) -> *const c_char {
-    store(&PROJECT_JS, format!("window.__capture({frame})"))
+    store(&PROJECT_JS, format!("(function(){{try{{\
+        if(window.__bundleError)return 'ERR:js:'+window.__bundleError;\
+        if(typeof window.__capture!=='function')return 'ERR:js:bundle gagal dimuat: __capture tidak terdaftar (kemungkinan syntax error di bundle/vendor)';\
+        return window.__capture({frame});\
+        }}catch(e){{return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}}}})()"))
 }
 
 /// Shim JS format mesin (video.json + scripts/mesin.js): membungkus
@@ -303,7 +315,7 @@ pub extern "C" fn c2v_mesin_config(spec: *const c_char, vo_duration: c_double) -
 pub extern "C" fn c2v_project_preview_js(frame: c_uint) -> *const c_char {
     store(
         &PROJECT_JS,
-        format!("(function(){{try{{if(window.__bundleError)return 'ERR:js:'+window.__bundleError;window.__setFrame({frame});return 'OK';}}catch(e){{return 'ERR:js:'+__errText(e);}}}})()"),
+        format!("(function(){{try{{if(window.__bundleError)return 'ERR:js:'+window.__bundleError;if(typeof window.__setFrame!=='function')return 'ERR:js:bundle gagal dimuat: __setFrame tidak terdaftar (kemungkinan syntax error di bundle/vendor)';window.__setFrame({frame});return 'OK';}}catch(e){{return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}}}})()"),
     )
 }
 
@@ -364,6 +376,21 @@ mod tests {
         assert_eq!(c2v_validate(1080, 1920, 0, 5.0), C2V_ERR_FPS);
         assert_eq!(c2v_validate(1080, 1920, 30, 0.0), C2V_ERR_DURATION);
         assert_eq!(c2v_validate(1080, 1920, 30, f64::NAN), C2V_ERR_DURATION);
+    }
+
+    #[test]
+    fn project_js_defensif_bundle_crash() {
+        // Bundle gagal parse: __getConfig/__capture/__setFrame tidak
+        // terdaftar. JS native wajib menampilkan __bundleError asli,
+        // bukan TypeError "... is not a function".
+        let cfg = unsafe { cstr(c2v_project_config_js()) };
+        assert!(cfg.contains("window.__bundleError"), "{cfg}");
+        assert!(cfg.contains("typeof window.__getConfig!=='function'"), "{cfg}");
+        let cap = unsafe { cstr(c2v_project_capture_js(7)) };
+        assert!(cap.contains("typeof window.__capture!=='function'"), "{cap}");
+        assert!(cap.contains("window.__capture(7)"), "{cap}");
+        let prev = unsafe { cstr(c2v_project_preview_js(3)) };
+        assert!(prev.contains("typeof window.__setFrame!=='function'"), "{prev}");
     }
 
     #[test]

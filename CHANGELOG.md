@@ -5,6 +5,20 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Show the real first JS error when a bundle crashes at load
+  (motor-bengkel 31 MB): the shell now installs
+  `window.onerror`/`unhandledrejection` capture before assets,
+  vendor, and bundle, because a syntax error in the bundle script
+  cannot be caught by the try/catch in that same script — the whole
+  script fails to parse and `__getConfig` is never registered, which
+  used to surface as the misleading "__getConfig is not a function".
+  Config/capture/preview JS and the ready check now report the
+  captured first error (or a clear "bundle gagal dimuat" message).
+  Importing `.glb`/`.gltf`/`.html`/`.wasm` (and similar) from
+  `public/` now returns the disk asset URL instead of "module not
+  found", and importing code from `public/`/`vendor/` fails at
+  bundle time with a clear staticFile/move-to-src message.
+
 - Fix black preview for iframe-player projects (puding-terakhir):
   public web assets (.html/.js/.mjs/.css/.json/.txt/.xml/.wasm)
   are no longer dropped at import; they are served from disk with

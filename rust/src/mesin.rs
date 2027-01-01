@@ -310,8 +310,9 @@ var durasi=specEnd();
 window.__getConfig=function(){
  if(window.__bundleError)return 'ERR:js:'+window.__bundleError;
  if(!(durasi>0))return 'ERR:video.json: durasi tidak terbaca (subtitle/penutup kosong dan tidak ada vo.mp3)';
- return JSON.stringify({id:'Mesin',width:W,height:H,fps:fps,
-  durationInFrames:Math.max(1,Math.ceil(durasi*fps))})};
+ window.__config={id:'Mesin',width:W,height:H,fps:fps,
+  durationInFrames:Math.max(1,Math.ceil(durasi*fps))};
+ return JSON.stringify(window.__config)};
 function errText(e){return String(e&&e.stack?String(e.stack).split('\n').slice(0,4).join(' | '):e)}
 function frameAt(t){var r=window.gambar(t);
  if(typeof r!=='string'||!r)throw new Error('gambar(t) tidak mengembalikan JPEG');
@@ -448,7 +449,7 @@ function energi(vo){
    if(window.__mixWavB64)return window.__mixWavB64;
    try{window.__mixWavB64=buatMix(vo)}catch(e){window.__mixWavB64=null}
    return window.__mixWavB64};
- }catch(e){window.__bundleError=errText(e)}
+ }catch(e){window.__bundleError=window.__bundleError||errText(e)}
  window.__c2vReady=true;
 })();
 })();

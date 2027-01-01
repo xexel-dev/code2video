@@ -5147,7 +5147,13 @@ fn is_asset_spec(spec: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico",
      ".mp4", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".aac", ".ogg",
      ".flac",
-     ".woff", ".woff2", ".ttf", ".otf", ".eot"]
+     ".woff", ".woff2", ".ttf", ".otf", ".eot",
+     // Aset 3D/web proyek besar: import model/player dari public/
+     // mengembalikan URL aset disk (__assetValue), bukan modul kode.
+     // Tanpa ini import .glb/.html/.wasm gagal "modul tidak ditemukan"
+     // padahal file-nya ada di ZIP dan sudah disajikan app.
+     ".glb", ".gltf", ".html", ".htm", ".wasm", ".txt", ".xml", ".md",
+     ".bin", ".hdr", ".ktx2"]
         .iter().any(|e| lower.ends_with(e))
 }
 
@@ -5547,7 +5553,27 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
                     deps.borrow_mut().push(id.clone());
                     return Ok(id);
                 }
-                let id = resolve_local(&files, &from_path, &local_spec)?;
+                let id = resolve_local(&files, &from_path, &local_spec)
+                    .map_err(|e| {
+                        // File kode di public/ tidak masuk manifest
+                        // bundle (disajikan sebagai aset disk untuk
+                        // staticFile/iframe): "tidak ditemukan"
+                        // menyesatkan karena file-nya ada di ZIP.
+                        let lower = clean_spec.to_lowercase();
+                        let is_code = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"]
+                            .iter().any(|x| lower.ends_with(x));
+                        if is_code && (clean_spec.contains("public/")
+                            || clean_spec.contains("/vendor/"))
+                        {
+                            format!(
+                                "Import kode dari public/ belum didukung: '{spec}' (dari {path}). \
+                                 File di public/ disajikan sebagai aset (staticFile/iframe), \
+                                 bukan dibundle. Pindahkan modul ini ke src/, atau muat lewat \
+                                 staticFile('...') / iframe seperti player.html.")
+                        } else {
+                            e
+                        }
+                    })?;
                 deps.borrow_mut().push(id.clone());
                 Ok(id)
             } else if is_node_builtin(spec) {
@@ -5604,7 +5630,7 @@ fn bundle_inner(manifest_json: &str) -> Result<String, String> {
         ));
     }
     out.push_str(&format!(
-        "try{{var __entryExports=__require('{}');         if(!window.__root&&__entryExports){{         var __rootComp=__entryExports.Root||__entryExports.default;         if(typeof __rootComp==='function')window.__root=__rootComp;}}         }}catch(e){{window.__bundleError=__errText(e);}}\n",
+        "try{{var __entryExports=__require('{}');         if(!window.__root&&__entryExports){{         var __rootComp=__entryExports.Root||__entryExports.default;         if(typeof __rootComp==='function')window.__root=__rootComp;}}         }}catch(e){{window.__bundleError=window.__bundleError||__errText(e);}}\n",
         sq_escape(&entry)));
     Ok(out)
 }
@@ -6083,6 +6109,37 @@ mod tests {
             assert!(!js.contains(&format!("__require('{bad}")), "{bad} tidak ter-erase: {js}");
             assert!(!js.contains(&format!("__require('src/{bad}")), "{bad} tidak ter-erase: {js}");
         }
+    }
+
+    #[test]
+    fn import_aset_besar_public_dan_kode_public() {
+        // Proyek besar (motor-bengkel 31 MB): import .glb/.html/.wasm
+        // dari public/ = URL aset disk, bukan "modul tidak ditemukan".
+        let m = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';\
+             import model from '../public/models/motor.glb';\
+             import player from '../public/player.html';\
+             import wasmUrl from '../public/vendor/mesin.wasm';\
+             const pakai=[model,player,wasmUrl];\
+             export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={1} fps={30} width={10} height={10}/>;"),
+        ]);
+        let js = bundle_project(&m);
+        assert!(!js.starts_with("ERR:"), "{js}");
+        assert!(js.contains("__assetValue('public/models/motor.glb')"), "{js}");
+        assert!(js.contains("__assetValue('public/player.html')"), "{js}");
+        assert!(js.contains("__assetValue('public/vendor/mesin.wasm')"), "{js}");
+        // Import kode dari public/vendor: error jelas menyebut
+        // staticFile/pindah ke src, bukan "tidak ditemukan".
+        let m2 = manifest(&[
+            ("src/index.ts", "import {registerRoot} from 'remotion';import {Root} from './Root';registerRoot(Root);"),
+            ("src/Root.tsx", "import {Composition} from 'remotion';\
+             import * as THREE from '../public/vendor/three.module.min.js';\
+             export const Root=()=><Composition id=\"E\" component={Root} durationInFrames={1} fps={30} width={10} height={10}/>;"),
+        ]);
+        let js2 = bundle_project(&m2);
+        assert!(js2.starts_with("ERR:Import kode dari public/"), "{js2}");
+        assert!(js2.contains("staticFile"), "{js2}");
     }
 
     #[test]

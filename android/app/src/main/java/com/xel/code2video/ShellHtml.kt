@@ -28,11 +28,28 @@ object ShellHtml {
      * String hasil bisa beberapa MB (bundle + data URI gambar):
      * bangun di background dispatcher, muat ke WebView di main thread.
      */
+    /**
+     * Penangkap error JS pertama saat shell dimuat, dipasang SEBELUM
+     * aset/vendor/bundle. SyntaxError di script bundle tidak bisa
+     * ditangkap try/catch di script yang sama (seluruh script gagal
+     * parse, `__getConfig` tidak pernah terdaftar) — window.onerror
+     * yang menerimanya. Hanya error pertama dan hanya sebelum config
+     * terbaca (`__config` terisi). Cerminan ProjectRenderer.swift.
+     */
+    private const val ERROR_CAPTURE_SCRIPT =
+        "<script>(function(){window.__bundleError=window.__bundleError||null;" +
+            "function cap(m){if(!window.__bundleError&&!window.__config&&m)" +
+            "window.__bundleError=String(m).slice(0,2000);}" +
+            "window.addEventListener('error',function(e){if(e&&e.message)" +
+            "cap(e.message+(e.lineno?' (baris '+e.lineno+(e.colno?':'+e.colno:'')+')':''));},true);" +
+            "window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;" +
+            "cap('unhandledrejection: '+((r&&r.stack)||r));});})();</script>\n"
+
     fun shell(context: Context, bundleJS: String, assets: Map<String, String>): String {
         val vendor = if (bundleJS.startsWith("/*c2v-three*/")) {
             val vendorJS = threeVendorJS(context) ?: "window.__vendorMissing=true;"
             "<script>try{" + escapeScript(vendorJS) +
-                "}catch(e){window.__bundleError='vendor three: '+(e&&e.stack||e);}</script>"
+                "}catch(e){window.__bundleError=window.__bundleError||('vendor three: '+(e&&e.stack||e));}</script>"
         } else {
             ""
         }
@@ -46,10 +63,11 @@ object ShellHtml {
             "<style>html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}\n" +
             "#root{position:absolute;inset:0}canvas{width:100%;height:100%;display:block}</style>\n" +
             "</head><body><div id=\"root\"></div>\n" +
+            ERROR_CAPTURE_SCRIPT +
             "<script>window.__assets=" + escapeScript(assetsJSON) + ";</script>\n" +
             vendor + "\n" +
             "<script>try{" + escapeScript(bundleJS) +
-            "}catch(e){window.__bundleError=String(e&&e.stack||e);}</script>\n" +
+            "}catch(e){window.__bundleError=window.__bundleError||String(e&&e.stack||e);}</script>\n" +
             "</body></html>"
     }
 
