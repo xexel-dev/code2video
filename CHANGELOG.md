@@ -5,6 +5,21 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Build 21 (version unchanged, shown as "0.1.8 (21)"): fix
+  `[capture-start frame 2058] JavaScript execution returned a
+  result of an unsupported type` on knalpot-brong — the labelled
+  error proved the capture-start eval itself failed on the heavy
+  scene-transition frame (t=68.6s, reflection + five characters
+  return after the engine segment), even though the script
+  returns the string `'WAIT'` and the same frame captures as a
+  normal string dataURL in Chromium. The capture work no longer
+  runs synchronously inside `evaluateJavaScript`: capture-start
+  only schedules it with `setTimeout(..., 0)` and returns
+  `'WAIT'` immediately, the frame is drawn in the timer task and
+  the result is polled (iOS `ProjectRenderer`, Android
+  `RenderEngine` parity). A capture eval that still fails with
+  "unsupported type" is retried on the same deterministic frame,
+  up to 3 attempts; other errors are not retried.
 - Build 20 (version unchanged, shown as "0.1.8 (20)" in the UI
   header): every native JS eval carries a label
   (config/preview/capture-start/poll/waitReady/mix/code-pause) and

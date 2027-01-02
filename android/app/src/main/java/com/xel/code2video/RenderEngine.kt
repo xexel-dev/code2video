@@ -158,7 +158,12 @@ object RenderEngine {
             "if(window.__bundleError)return 'ERR:js:'+window.__bundleError;" +
             "if(typeof window.__captureAsync!=='function'&&typeof window.__capture!=='function')" +
             "return 'ERR:js:bundle gagal dimuat: __capture tidak terdaftar (kemungkinan syntax error di bundle/vendor)';" +
+            // Kerja capture berat ditunda keluar eval (setTimeout):
+            // eval sinkron yang menggambar frame three.js penuh
+            // ditolak WKWebView iOS sebagai "unsupported type" di
+            // frame transisi knalpot-brong 2058; Android disamakan.
             "window.__c2vCaptureResult=null;" +
+            "setTimeout(function(){try{" +
             "var p=(typeof window.__captureAsync==='function')" +
             "?window.__captureAsync($frame):window.__capture($frame);" +
             "Promise.resolve(p).then(function(v){" +
@@ -169,6 +174,8 @@ object RenderEngine {
             "window.__c2vCaptureResult='ERR:js:'+" +
             "(window.__errText?window.__errText(e):String(e&&e.stack||e));" +
             "});" +
+            "}catch(e){window.__c2vCaptureResult='ERR:js:'+" +
+            "(window.__errText?window.__errText(e):String(e&&e.stack||e));}},0);" +
             "return 'WAIT';" +
             "}catch(e){return 'ERR:js:'+" +
             "(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()"

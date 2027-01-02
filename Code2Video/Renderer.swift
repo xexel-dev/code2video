@@ -105,10 +105,10 @@ func c2vWrappedEvalJS(_ js: String, label: String) -> String {
     "(function(){var __v=(\(js));"
         + "if(__v===undefined)return null;"
         + "if(typeof __v==='number'&&!isFinite(__v))"
-        + "return 'ERR:js:[\(label) · 0.1.8 (20)] hasil eval angka tak hingga (NaN/Infinity)';"
+        + "return 'ERR:js:[\(label) · 0.1.8 (21)] hasil eval angka tak hingga (NaN/Infinity)';"
         + "return (typeof __v==='string'||typeof __v==='number'"
         + "||typeof __v==='boolean'||__v===null)?__v"
-        + ":'ERR:js:[\(label) · 0.1.8 (20)] hasil eval mengembalikan '+typeof __v"
+        + ":'ERR:js:[\(label) · 0.1.8 (21)] hasil eval mengembalikan '+typeof __v"
         + "+' bukan string/number (Promise/objek tidak bisa diterima WKWebView)';})()"
 }
 
@@ -128,7 +128,7 @@ func c2vEvaluateJS(_ wv: WKWebView, _ js: String, timeout: TimeInterval,
                 let msg = (ns.userInfo["WKJavaScriptExceptionMessage"] as? String)
                     ?? error.localizedDescription
                 once.resume(throwing: RenderError.jsError(
-                    "[\(label) · 0.1.8 (20)] \(msg)"))
+                    "[\(label) · 0.1.8 (21)] \(msg)"))
             }
         }
         c2vWatchdog(once, timeout: timeout,

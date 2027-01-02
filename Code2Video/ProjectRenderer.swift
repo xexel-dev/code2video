@@ -357,12 +357,43 @@ final class ProjectEngine: ObservableObject {
     /// yang lolos, tipe lain jadi error jelas. Timeout total 60
     /// detik (bundle sendiri menyerah di 25 detik dengan ERR:).
     private func captureFrame(_ wv: WKWebView, frame: Int) async throws -> String {
+        // Frame deterministik: kegagalan "unsupported type" dari
+        // WKWebView pada eval capture (frame berat transisi scene
+        // knalpot-brong 2058, sesudah 2058 frame render panas)
+        // dicoba ulang frame yang sama, maks 3x. Error lain
+        // (batal/proses mati/JS proyek) tidak di-retry.
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                return try await captureFrameOnce(wv, frame: frame)
+            } catch let error as RenderError {
+                let text = error.errorDescription ?? ""
+                guard text.contains("unsupported type"), attempt < 3,
+                      abortError() == nil else { throw error }
+                try? await Task.sleep(
+                    nanoseconds: UInt64(attempt) * 500_000_000)
+            }
+        }
+    }
+
+    private func captureFrameOnce(_ wv: WKWebView, frame: Int) async throws -> String {
+        // Kerja capture berat TIDAK dijalankan sinkron di dalam
+        // evaluateJavaScript: eval hanya menjadwalkan setTimeout
+        // lalu langsung kembali 'WAIT', frame digambar di task
+        // timer, hasil di-poll. Eval sinkron yang menggambar frame
+        // three.js penuh (reflection+bloom+tokoh) di frame transisi
+        // knalpot-brong 2058 ditolak WKWebView sebagai
+        // "result of an unsupported type" walau script-nya
+        // mengembalikan string 'WAIT' (terbukti di Chromium frame
+        // yang sama keluar dataURL string normal).
         let startJS = """
         (function(){try{
         if(window.__bundleError)return 'ERR:js:'+window.__bundleError;
         if(typeof window.__captureAsync!=='function'&&typeof window.__capture!=='function')
           return 'ERR:js:bundle gagal dimuat: __capture tidak terdaftar (kemungkinan syntax error di bundle/vendor)';
         window.__c2vCaptureResult=null;
+        setTimeout(function(){try{
         var p=(typeof window.__captureAsync==='function')
           ?window.__captureAsync(\(frame)):window.__capture(\(frame));
         Promise.resolve(p).then(function(v){
@@ -371,6 +402,7 @@ final class ProjectEngine: ObservableObject {
         },function(e){
           window.__c2vCaptureResult='ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));
         });
+        }catch(e){window.__c2vCaptureResult='ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}},0);
         return 'WAIT';
         }catch(e){return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()
         """
