@@ -41,6 +41,9 @@ final class ProjectEngine: ObservableObject {
     @Published var statusText: String = ""
     @Published var config: ProjectConfig?
     @Published var audioWarning: String?
+    /// Frame checkpoint render proyek aktif (0 = tidak ada);
+    /// tombol render jadi "Lanjutkan" bila >0.
+    @Published var resumeFrame: Int = 0
 
     private var cancelRequested = false
     // Flag proses web dipisah per webview: preview dan render adalah
@@ -170,10 +173,13 @@ final class ProjectEngine: ObservableObject {
         }
     }
 
-    /// Eval poll/chunk capture: kegagalan "unsupported type" dari
-    /// WKWebView dicoba ulang eval yang sama maks 3x jeda
-    /// 0,5/1 dtk (hasil capture tetap tersimpan di JS, jadi retry
-    /// tidak menggambar ulang frame). Error lain tidak di-retry.
+    /// Eval capture (start/poll/chunk): kegagalan "unsupported
+    /// type" dari WKWebView dicoba ulang eval yang sama maks 10x
+    /// backoff 0,5..5 dtk (total ~30 dtk; hasil capture tetap
+    /// tersimpan di JS, retry tidak menggambar ulang frame).
+    /// Render panjang/panas (knalpot frame 2958/2989 build 22)
+    /// menolak eval pendek sekalipun; 3x retry tidak cukup.
+    /// Error lain tidak di-retry.
     private func evaluateCaptureRetry(_ wv: WKWebView, _ js: String,
                                       timeout: TimeInterval,
                                       label: String) async throws -> Any? {
@@ -185,10 +191,11 @@ final class ProjectEngine: ObservableObject {
                                           label: label)
             } catch let error as RenderError {
                 let text = error.errorDescription ?? ""
-                guard text.contains("unsupported type"), attempt < 3,
+                guard text.contains("unsupported type"), attempt < 10,
                       abortError() == nil else { throw error }
-                try? await Task.sleep(
-                    nanoseconds: UInt64(attempt) * 500_000_000)
+                statusText = "Menunggu mesin render pulih… (\(attempt)/10)"
+                try? await Task.sleep(nanoseconds:
+                    UInt64(min(attempt, 10)) * 500_000_000)
             }
         }
     }
@@ -212,6 +219,7 @@ final class ProjectEngine: ObservableObject {
         assetHandler.files = project.assetFiles
         self.project = project
         config = nil
+        resumeFrame = 0
         // Peringatan audio proyek sebelumnya jangan ikut tampil di
         // proyek yang baru dimuat ini.
         audioWarning = nil
@@ -240,6 +248,7 @@ final class ProjectEngine: ObservableObject {
             }
             try cfg.validate()
             config = cfg
+            resumeFrame = checkpointResumeFrame(project: project, cfg: cfg)
             await fetchMixIfNeeded(wv)
             // Preview frame 30: frame 0 sering fade-in hitam penuh.
             _ = try? await preview(frame: min(30, max(cfg.durationInFrames - 1, 0)))
@@ -379,23 +388,27 @@ final class ProjectEngine: ObservableObject {
     /// pernah diterima sebagai string: hanya string dataURL/ERR:
     /// yang lolos, tipe lain jadi error jelas. Timeout total 60
     /// detik (bundle sendiri menyerah di 25 detik dengan ERR:).
-    private func captureFrame(_ wv: WKWebView, frame: Int) async throws -> String {
-        // Frame deterministik: kegagalan "unsupported type" dari
-        // WKWebView pada eval capture (frame berat transisi scene
-        // knalpot-brong 2058, sesudah 2058 frame render panas)
-        // dicoba ulang frame yang sama, maks 3x. Error lain
-        // (batal/proses mati/JS proyek) tidak di-retry.
-        var attempt = 0
+    /// Capture dengan pemulihan tuntas: retry eval sabar di dalam
+    /// captureFrameOnce; bila tetap "unsupported type", webview
+    /// render dimuat ulang (bundle sama) dan frame deterministik
+    /// yang sama dicapture ulang, maks 2x reload. Error lain
+    /// (batal/proses mati/JS proyek) tidak di-retry/reload.
+    private func captureFrame(_ wv: inout WKWebView, frame: Int,
+                              reload: () async throws -> WKWebView)
+        async throws -> String {
+        var reloads = 0
         while true {
-            attempt += 1
             do {
                 return try await captureFrameOnce(wv, frame: frame)
             } catch let error as RenderError {
                 let text = error.errorDescription ?? ""
-                guard text.contains("unsupported type"), attempt < 3,
+                guard text.contains("unsupported type"), reloads < 2,
                       abortError() == nil else { throw error }
-                try? await Task.sleep(
-                    nanoseconds: UInt64(attempt) * 500_000_000)
+                reloads += 1
+                statusText = "Memuat ulang mesin render… (\(reloads)/2)"
+                wv.stopLoading()
+                renderProcessTerminated = false
+                wv = try await reload()
             }
         }
     }
@@ -429,7 +442,7 @@ final class ProjectEngine: ObservableObject {
         return 'WAIT';
         }catch(e){return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()
         """
-        let started = try await evaluate(
+        let started = try await evaluateCaptureRetry(
             wv, startJS, timeout: 30, label: "capture-start frame \(frame)")
         guard let startText = started as? String else {
             throw RenderError.jsError(
@@ -441,7 +454,7 @@ final class ProjectEngine: ObservableObject {
                 "capture frame \(frame) mengembalikan '\(String(startText.prefix(60)))', bukan WAIT/ERR:")
         }
         // Poll hanya status pendek WAIT:n / DONE:panjang; dataURL
-        // raksasa diambil per chunk <=200k char. Mengembalikan
+        // raksasa diambil per chunk <=256k char. Mengembalikan
         // dataURL utuh sekali eval ditolak WKWebView sebagai
         // "unsupported type" di poll frame 2484 knalpot-brong
         // (build 21, sesudah capture-start diperbaiki).
@@ -452,7 +465,7 @@ final class ProjectEngine: ObservableObject {
           ?window.__pendingDelayCount():0;
         return 'WAIT:'+n;})()
         """
-        let deadline = Date().addingTimeInterval(60)
+        let deadline = Date().addingTimeInterval(150)
         var lastPending = 0
         while true {
             if let error = abortError() { throw error }
@@ -473,7 +486,7 @@ final class ProjectEngine: ObservableObject {
                 var offset = 0
                 while offset < total {
                     if let error = abortError() { throw error }
-                    let end = min(offset + 200_000, total)
+                    let end = min(offset + 262_144, total)
                     let chunkJS = "(function(){var r=window.__c2vCaptureResult;"
                         + "return (typeof r==='string')"
                         + "?r.substring(\(offset),\(end)):'ERR:hasil capture hilang';})()"
@@ -496,10 +509,144 @@ final class ProjectEngine: ObservableObject {
             if Date() > deadline {
                 throw RenderError.jsError(
                     lastPending > 0
-                        ? "delayRender capture frame \(frame) tidak selesai dalam 60 detik (\(lastPending) handle masih pending); continueRender tidak dipanggil"
-                        : "capture frame \(frame) tidak selesai dalam 60 detik (JS macet?)")
+                        ? "delayRender capture frame \(frame) tidak selesai dalam 150 detik (\(lastPending) handle masih pending); continueRender tidak dipanggil"
+                        : "capture frame \(frame) tidak selesai dalam 150 detik (JS macet?)")
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            // Poll 10ms (dulu 50ms): tidur poll rata-rata menambah
+            // ~25ms/frame; eval status pendek + retry sabar menjaga
+            // stabilitasnya di render panas.
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+
+    // MARK: - Checkpoint render (segmen MP4 di disk)
+    //
+    // Render panjang yang gagal/dibatal di frame 2958/2989 tidak
+    // boleh ulang dari 0. Frame ditulis per segmen 150 frame ke
+    // file MP4 final per segmen; meta.json mencatat segmen selesai
+    // untuk identitas proyek+config yang sama. Render berikutnya
+    // lanjut dari segmen terakhir, di akhir segmen digabung
+    // passthrough (tanpa re-encode) lalu mux audio seperti biasa.
+
+    private struct CheckpointMeta: Codable {
+        var key: String
+        var totalFrames: Int
+        var segmentFrames: Int
+        var completedSegments: Int
+    }
+
+    private static let checkpointSegmentFrames = 150
+
+    private func checkpointKey(project: ImportedProject,
+                               cfg: ProjectConfig) -> String {
+        // FNV-1a 64 atas identitas proyek+config: bundle berubah
+        // atau config beda = checkpoint lain, tidak nyampur.
+        var hash: UInt64 = 0xcbf29ce484222325
+        func mix(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+        }
+        mix(project.name)
+        mix(project.bundleJS)
+        mix("\(cfg.id)|\(cfg.width)x\(cfg.height)|\(cfg.fps)|\(cfg.durationInFrames)")
+        return String(hash, radix: 16)
+    }
+
+    private func checkpointDir(key: String) -> URL {
+        let base = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("checkpoint-\(key)")
+    }
+
+    private func checkpointMeta(dir: URL) -> CheckpointMeta? {
+        guard let data = try? Data(
+            contentsOf: dir.appendingPathComponent("meta.json")) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(CheckpointMeta.self, from: data)
+    }
+
+    private func saveCheckpointMeta(_ meta: CheckpointMeta, dir: URL) {
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(meta) {
+            try? data.write(to: dir.appendingPathComponent("meta.json"),
+                            options: .atomic)
+        }
+    }
+
+    private func segmentURL(dir: URL, index: Int) -> URL {
+        dir.appendingPathComponent(String(format: "seg-%04d.mp4", index))
+    }
+
+    /// Frame resume sah untuk proyek+config ini (0 = tidak ada).
+    /// Segmen tercatat harus benar-benar ada dan tidak kosong;
+    /// segmen pertama yang hilang memotong resume di situ.
+    private func checkpointResumeFrame(project: ImportedProject,
+                                       cfg: ProjectConfig) -> Int {
+        let key = checkpointKey(project: project, cfg: cfg)
+        let dir = checkpointDir(key: key)
+        guard let meta = checkpointMeta(dir: dir), meta.key == key,
+              meta.totalFrames == cfg.durationInFrames,
+              meta.segmentFrames == Self.checkpointSegmentFrames,
+              meta.completedSegments > 0 else { return 0 }
+        var valid = 0
+        for index in 0..<meta.completedSegments {
+            let url = segmentURL(dir: dir, index: index)
+            let size = (try? FileManager.default.attributesOfItem(
+                atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+            if size <= 0 { break }
+            valid += 1
+        }
+        return min(valid * meta.segmentFrames, cfg.durationInFrames)
+    }
+
+    /// Gabung segmen MP4 jadi satu file passthrough (tanpa
+    /// re-encode): composition insert tiap segmen berurutan.
+    private func concatSegments(_ segments: [URL], fps: Int,
+                                outURL: URL) async throws {
+        if segments.count == 1 {
+            try? FileManager.default.removeItem(at: outURL)
+            try FileManager.default.copyItem(at: segments[0], to: outURL)
+            return
+        }
+        let composition = AVMutableComposition()
+        guard let track = composition.addMutableTrack(
+            withMediaType: .video,
+            preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw RenderError.writerFailed("track gabungan segmen gagal dibuat")
+        }
+        var cursor = CMTime.zero
+        for segment in segments {
+            let asset = AVURLAsset(url: segment)
+            guard let source = asset.tracks(withMediaType: .video).first else {
+                throw RenderError.writerFailed(
+                    "segmen checkpoint rusak: \(segment.lastPathComponent)")
+            }
+            let duration = asset.duration
+            try track.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration),
+                of: source, at: cursor)
+            cursor = CMTimeAdd(cursor, duration)
+        }
+        try? FileManager.default.removeItem(at: outURL)
+        guard let export = AVAssetExportSession(
+            asset: composition, presetName: AVAssetExportPresetPassthrough)
+        else {
+            throw RenderError.writerFailed("export gabungan segmen tidak tersedia")
+        }
+        export.outputURL = outURL
+        export.outputFileType = .mp4
+        export.shouldOptimizeForNetworkUse = false
+        await export.export()
+        if export.status != .completed {
+            throw RenderError.writerFailed(
+                export.error?.localizedDescription
+                    ?? "gabung segmen checkpoint gagal")
         }
     }
 
@@ -582,145 +729,224 @@ final class ProjectEngine: ObservableObject {
         }
 
         // WebView render terpisah dari preview, canvas resolusi penuh.
-        let wv = await makeWebView(width: cfg.width, height: cfg.height)
-        renderDelegate = try await c2vLoadHTML(
-            Self.shellHTML(bundleJS: project.bundleJS, assets: project.assets),
-            in: wv, abort: abort,
-            onTerminate: { [weak self] in self?.renderProcessTerminated = true })
-        try await waitReady(wv)
-        _ = try await evaluate(wv, String(cString: c2v_project_config_js()),
-                               timeout: 15, label: "config")
-        await fetchMixIfNeeded(wv)
+        // reloadRenderWebView: muat ulang bundle sama ke webview baru
+        // (pemulihan capture "unsupported type" sesudah retry sabar).
+        func makeRenderWebView() async throws -> WKWebView {
+            let fresh = await makeWebView(width: cfg.width, height: cfg.height)
+            renderDelegate = try await c2vLoadHTML(
+                Self.shellHTML(bundleJS: project.bundleJS,
+                               assets: project.assets),
+                in: fresh, abort: abort,
+                onTerminate: { [weak self] in
+                    self?.renderProcessTerminated = true
+                })
+            try await waitReady(fresh)
+            _ = try await evaluate(
+                fresh, String(cString: c2v_project_config_js()),
+                timeout: 15, label: "config")
+            await fetchMixIfNeeded(fresh)
+            return fresh
+        }
+        var wv = try await makeRenderWebView()
         let renderProject = self.project ?? project
 
         // Dua tahap: render video TANPA audio dulu, mux audio belakangan.
         // Satu writer video+audio deadlock di ~frame 31-35: writer berhenti
         // menerima video menunggu audio (interleaving), audio tidak mengejar.
-        // Nama file disanitasi + unik (nama proyek dari ZIP bisa berisi
-        // karakter path; dua render tidak saling menimpa).
         let finalURL = c2vTmpURL(stem: renderProject.name, ext: "mp4")
         let outURL = renderProject.audioURL == nil ? finalURL
             : c2vTmpURL(stem: renderProject.name + "-silent", ext: "mp4")
-        let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
-        let bitrate = Int(c2v_bitrate(UInt32(cfg.width), UInt32(cfg.height), UInt32(cfg.fps)))
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: cfg.width,
-            AVVideoHeightKey: cfg.height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: bitrate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-            ],
-        ])
-        videoInput.expectsMediaDataInRealTime = false
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: videoInput,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: cfg.width,
-                kCVPixelBufferHeightKey as String: cfg.height,
-                // Metal-compatible supaya CIContext (Metal) render
-                // langsung ke buffer pool writer.
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
-            ])
-        guard writer.canAdd(videoInput) else {
-            throw RenderError.writerFailed("input video tidak bisa ditambahkan")
-        }
-        writer.add(videoInput)
-
-        guard writer.startWriting() else {
-            throw RenderError.writerFailed(writer.error?.localizedDescription ?? "startWriting gagal")
-        }
-        writer.startSession(atSourceTime: .zero)
-
         let total = cfg.durationInFrames
-        var pending: (Int, Task<Result<CVPixelBuffer, FrameConvertError>, Never>)?
+        let bitrate = Int(c2v_bitrate(UInt32(cfg.width), UInt32(cfg.height),
+                                      UInt32(cfg.fps)))
+
+        // Checkpoint segmen: lanjut dari segmen selesai terakhir
+        // untuk proyek+config sama; gagal/batal menyimpan meta.
+        let cpKey = checkpointKey(project: project, cfg: cfg)
+        let cpDir = checkpointDir(key: cpKey)
+        let segFrames = Self.checkpointSegmentFrames
+        let totalSegments = (total + segFrames - 1) / segFrames
+        var completedSegments = min(
+            checkpointResumeFrame(project: project, cfg: cfg) / segFrames,
+            totalSegments)
+        if completedSegments > 0 {
+            statusText = "Melanjutkan render dari frame "
+                + "\(min(completedSegments * segFrames, total))/\(total)…"
+            progress = Double(min(completedSegments * segFrames, total))
+                / Double(total)
+                * (renderProject.audioURL == nil ? 1 : 0.95)
+        }
+        func persistCheckpoint() {
+            saveCheckpointMeta(
+                CheckpointMeta(key: cpKey, totalFrames: total,
+                               segmentFrames: segFrames,
+                               completedSegments: completedSegments),
+                dir: cpDir)
+            resumeFrame = min(completedSegments * segFrames, total)
+        }
+
         var lastUIUpdate = Date.distantPast
         var lastYield = Date()
-        // Semua kegagalan loop (batal/timeout/writer) membersihkan
-        // writer + file separuh jadi di satu tempat.
-        do {
-            for i in 0..<total {
-                if let error = abortError() { throw error }
-                // Menunggu delayRender lewat __captureAsync; hasil
-                // dijamin string (Promise tidak lolos sebagai string).
-                let dataURL = try await captureFrame(wv, frame: i)
-                if dataURL.hasPrefix("ERR:") {
-                    throw RenderError.jsError(
-                        String(dataURL.dropFirst(
-                            dataURL.hasPrefix("ERR:js:") ? 7 : 4)))
-                }
-                // Tunggu writer siap TANPA memblokir main thread (dulu
-                // Thread.sleep di sini bikin UI freeze total & tombol
-                // batal tidak bisa disentuh), dengan watchdog 10 detik.
-                try await c2vWaitWriterReady(input: videoInput, writer: writer,
-                                             frame: i, abort: abort)
-                // Pipeline konversi: frame ini dikonversi di background
-                // (Hybrid: genap Metal, ganjil CPU, paralel antar-frame),
-                // frame sebelumnya di-append sekarang — urutan dijaga.
-                let frameIndex = i
-                let pool = adaptor.pixelBufferPool
-                let conversion = Task.detached(priority: .userInitiated) { () -> Result<CVPixelBuffer, FrameConvertError> in
-                    autoreleasepool {
-                        guard let comma = dataURL.firstIndex(of: ","),
-                              let jpeg = Data(base64Encoded: String(dataURL[dataURL.index(after: comma)...]))
-                        else { return .failure(.decodeFailed) }
-                        return MetalFrameConverter.shared.pixelBuffer(
-                            fromImageData: jpeg, width: cfg.width, height: cfg.height,
-                            pool: pool, frameIndex: frameIndex)
-                    }
-                }
-                if let pending {
-                    try await c2vWaitWriterReady(input: videoInput, writer: writer,
-                                                 frame: pending.0, abort: abort)
-                    let buffer = try await c2vAwaitFrame(pending.1, frame: pending.0,
-                                                         abort: abort)
-                    let time = CMTime(value: CMTimeValue(pending.0),
-                                      timescale: CMTimeScale(cfg.fps))
-                    if !adaptor.append(buffer, withPresentationTime: time) {
-                        throw RenderError.writerFailed(writer.error?.localizedDescription ?? "append frame gagal")
-                    }
-                }
-                pending = (frameIndex, conversion)
-                // Update UI di-throttle 250ms: @Published tiap frame bikin
-                // SwiftUI re-render terus dan sentuhan terasa macet.
-                let now = Date()
-                if i == total - 1 || now.timeIntervalSince(lastUIUpdate) >= 0.25 {
-                    lastUIUpdate = now
-                    progress = Double(i + 1) / Double(total) * (renderProject.audioURL == nil ? 1 : 0.95)
-                    statusText = "Render frame \(i + 1)/\(total)…"
-                }
-                // Beri main runloop kesempatan memproses sentuhan (batal)
-                // minimal tiap ~50ms.
-                if now.timeIntervalSince(lastYield) >= 0.05 {
-                    lastYield = now
-                    try? await Task.sleep(nanoseconds: 1_000_000)
-                }
+        while completedSegments < totalSegments {
+            let segIndex = completedSegments
+            let segStart = segIndex * segFrames
+            let segEnd = min(segStart + segFrames, total)
+            let segURL = segmentURL(dir: cpDir, index: segIndex)
+            try? FileManager.default.createDirectory(
+                at: cpDir, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: segURL)
+            let writer = try AVAssetWriter(outputURL: segURL, fileType: .mp4)
+            let videoInput = AVAssetWriterInput(mediaType: .video,
+                                                outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: cfg.width,
+                AVVideoHeightKey: cfg.height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: bitrate,
+                    AVVideoProfileLevelKey:
+                        AVVideoProfileLevelH264HighAutoLevel,
+                ],
+            ])
+            videoInput.expectsMediaDataInRealTime = false
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: videoInput,
+                sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String:
+                        kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: cfg.width,
+                    kCVPixelBufferHeightKey as String: cfg.height,
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String:
+                        [String: Any](),
+                ])
+            guard writer.canAdd(videoInput) else {
+                throw RenderError.writerFailed(
+                    "input video tidak bisa ditambahkan")
             }
+            writer.add(videoInput)
+            guard writer.startWriting() else {
+                throw RenderError.writerFailed(
+                    writer.error?.localizedDescription
+                        ?? "startWriting gagal")
+            }
+            writer.startSession(atSourceTime: .zero)
+            // Pipeline konversi dalam dengan backpressure: capture
+            // jalan mendahului konversi+append maks pipelineDepth
+            // frame (Hybrid 4: Metal/CPU bergantian paralel; mode
+            // lain 2). Buffer 1080x1920 ~8MB/frame, antrean penuh
+            // = append tertua dulu, urutan tetap.
+            let pipelineDepth =
+                MetalFrameConverter.shared.mode == "hybrid" ? 4 : 2
+            var pendingQueue: [(Int, Task<Result<CVPixelBuffer,
+                                                 FrameConvertError>,
+                                          Never>)] = []
+            do {
+                for i in segStart..<segEnd {
+                    if let error = abortError() { throw error }
+                    let dataURL = try await captureFrame(
+                        &wv, frame: i, reload: makeRenderWebView)
+                    if dataURL.hasPrefix("ERR:") {
+                        throw RenderError.jsError(
+                            String(dataURL.dropFirst(
+                                dataURL.hasPrefix("ERR:js:") ? 7 : 4)))
+                    }
+                    try await c2vWaitWriterReady(
+                        input: videoInput, writer: writer,
+                        frame: i, abort: abort)
+                    let frameIndex = i
+                    let pool = adaptor.pixelBufferPool
+                    let conversion = Task.detached(
+                        priority: .userInitiated
+                    ) { () -> Result<CVPixelBuffer, FrameConvertError> in
+                        autoreleasepool {
+                            guard let comma = dataURL.firstIndex(of: ","),
+                                  let jpeg = Data(base64Encoded: String(
+                                    dataURL[dataURL.index(
+                                        after: comma)...]))
+                            else { return .failure(.decodeFailed) }
+                            return MetalFrameConverter.shared.pixelBuffer(
+                                fromImageData: jpeg, width: cfg.width,
+                                height: cfg.height, pool: pool,
+                                frameIndex: frameIndex)
+                        }
+                    }
+                    pendingQueue.append((frameIndex, conversion))
+                    if pendingQueue.count >= pipelineDepth {
+                        let oldest = pendingQueue.removeFirst()
+                        try await c2vWaitWriterReady(
+                            input: videoInput, writer: writer,
+                            frame: oldest.0, abort: abort)
+                        let buffer = try await c2vAwaitFrame(
+                            oldest.1, frame: oldest.0, abort: abort)
+                        let time = CMTime(
+                            value: CMTimeValue(oldest.0 - segStart),
+                            timescale: CMTimeScale(cfg.fps))
+                        if !adaptor.append(buffer,
+                                           withPresentationTime: time) {
+                            throw RenderError.writerFailed(
+                                writer.error?.localizedDescription
+                                    ?? "append frame gagal")
+                        }
+                    }
+                    let now = Date()
+                    if i == total - 1
+                        || now.timeIntervalSince(lastUIUpdate) >= 0.25 {
+                        lastUIUpdate = now
+                        progress = Double(i + 1) / Double(total)
+                            * (renderProject.audioURL == nil ? 1 : 0.95)
+                        statusText = "Render frame \(i + 1)/\(total)…"
+                    }
+                    if now.timeIntervalSince(lastYield) >= 0.05 {
+                        lastYield = now
+                        try? await Task.sleep(nanoseconds: 1_000_000)
+                    }
+                }
+                while !pendingQueue.isEmpty {
+                    let oldest = pendingQueue.removeFirst()
+                    try await c2vWaitWriterReady(
+                        input: videoInput, writer: writer,
+                        frame: oldest.0, abort: abort)
+                    let buffer = try await c2vAwaitFrame(
+                        oldest.1, frame: oldest.0, abort: abort)
+                    let time = CMTime(
+                        value: CMTimeValue(oldest.0 - segStart),
+                        timescale: CMTimeScale(cfg.fps))
+                    if !adaptor.append(buffer,
+                                       withPresentationTime: time) {
+                        throw RenderError.writerFailed(
+                            writer.error?.localizedDescription
+                                ?? "append frame gagal")
+                    }
+                }
+                videoInput.markAsFinished()
+                try await c2vFinishWriting(writer, abort: abort)
+            } catch {
+                // Segmen separuh jadi dibuang; segmen selesai +
+                // meta tetap: render berikutnya lanjut, bukan ulang.
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: segURL)
+                persistCheckpoint()
+                throw error
+            }
+            completedSegments += 1
+            persistCheckpoint()
+        }
 
-            // Frame terakhir: watchdog + batal yang sama seperti frame
-            // lain (dulu loop tunggu tanpa batas di sini bisa menggantung
-            // render di 100% selamanya).
-            if let pending {
-                try await c2vWaitWriterReady(input: videoInput, writer: writer,
-                                             frame: pending.0, abort: abort)
-                let buffer = try await c2vAwaitFrame(pending.1, frame: pending.0,
-                                                     abort: abort)
-                let time = CMTime(value: CMTimeValue(pending.0),
-                                  timescale: CMTimeScale(cfg.fps))
-                if !adaptor.append(buffer, withPresentationTime: time) {
-                    throw RenderError.writerFailed(writer.error?.localizedDescription ?? "append frame gagal")
-                }
-            }
-            statusText = "Menyelesaikan file…"
-            videoInput.markAsFinished()
-            try await c2vFinishWriting(writer, abort: abort)
+        // Semua segmen selesai: gabung passthrough, checkpoint
+        // dibersihkan hanya sesudah gabungan terbukti jadi.
+        statusText = "Menyelesaikan file…"
+        let segmentURLs = (0..<totalSegments).map {
+            segmentURL(dir: cpDir, index: $0)
+        }
+        do {
+            try await concatSegments(segmentURLs, fps: cfg.fps,
+                                     outURL: outURL)
         } catch {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: outURL)
+            persistCheckpoint()
             throw error
         }
+        try? FileManager.default.removeItem(at: cpDir)
+        resumeFrame = 0
         guard let audioURL = renderProject.audioURL else {
             progress = 1
             statusText = "Selesai"

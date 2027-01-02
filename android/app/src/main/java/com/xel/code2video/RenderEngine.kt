@@ -135,7 +135,32 @@ object RenderEngine {
                         "masih pending); continueRender tidak dipanggil"
                 )
             }
-            kotlinx.coroutines.delay(50)
+            kotlinx.coroutines.delay(10)
+        }
+    }
+
+    /**
+     * Eval capture (start/poll/chunk): "unsupported type" dicoba
+     * ulang maks 10x backoff 0,5..5 dtk (~30 dtk), paritas iOS
+     * build 23. Hasil capture tetap tersimpan di JS.
+     */
+    private suspend fun evalCaptureRetry(
+        engine: WebEngine,
+        js: String,
+        isCancelled: () -> Boolean,
+    ): String? {
+        var attempt = 0
+        while (true) {
+            attempt += 1
+            try {
+                return engine.eval(js)
+            } catch (e: Exception) {
+                if (attempt >= 10 ||
+                    !(e.message ?: "").contains("unsupported type") ||
+                    isCancelled()
+                ) throw e
+                kotlinx.coroutines.delay(minOf(attempt, 10) * 500L)
+            }
         }
     }
 
@@ -145,7 +170,7 @@ object RenderEngine {
      * `__capture` sinkron), hasilnya disimpan JS ke
      * `window.__c2vCaptureResult` lalu di-poll native. Promise TIDAK
      * pernah diterima sebagai string: hanya string dataURL/`ERR:`
-     * yang lolos, tipe lain jadi error jelas. Timeout total 60 detik
+     * yang lolos, tipe lain jadi error jelas. Timeout total 150 detik
      * (bundle sendiri menyerah di 25 detik dengan `ERR:`).
      * Main thread.
      */
@@ -179,7 +204,7 @@ object RenderEngine {
             "return 'WAIT';" +
             "}catch(e){return 'ERR:js:'+" +
             "(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()"
-        val started = engine.eval(startJs)
+        val started = evalCaptureRetry(engine, startJs, isCancelled)
             ?: throw IllegalStateException(
                 "capture frame $frame mengembalikan null dari WebView, bukan string"
             )
@@ -191,26 +216,11 @@ object RenderEngine {
             )
         }
         // Poll hanya status pendek WAIT:n / DONE:panjang; dataURL
-        // raksasa diambil per chunk <=200k char (paritas iOS:
+        // raksasa diambil per chunk <=256k char (paritas iOS:
         // dataURL utuh sekali eval ditolak WKWebView sebagai
         // "unsupported type" di poll frame 2484 knalpot-brong).
         // Eval poll/chunk yang kena unsupported dicoba ulang
         // maks 3x jeda 0,5/1 dtk; hasil tetap tersimpan di JS.
-        suspend fun evalCaptureRetry(js: String): String? {
-            var attempt = 0
-            while (true) {
-                attempt += 1
-                try {
-                    return engine.eval(js)
-                } catch (e: Exception) {
-                    if (attempt >= 3 ||
-                        !(e.message ?: "").contains("unsupported type") ||
-                        isCancelled()
-                    ) throw e
-                    kotlinx.coroutines.delay(attempt * 500L)
-                }
-            }
-        }
         val pollJs = "(function(){var r=window.__c2vCaptureResult;" +
             "if(typeof r==='string')return 'DONE:'+r.length;" +
             "var n=(typeof window.__pendingDelayCount==='function')" +
@@ -222,7 +232,7 @@ object RenderEngine {
             if (isCancelled() || !currentCoroutineContext().isActive) {
                 throw RenderCancelledException()
             }
-            val text = evalCaptureRetry(pollJs)
+            val text = evalCaptureRetry(engine, pollJs, isCancelled)
                 ?: throw IllegalStateException(
                     "capture frame $frame mengembalikan null dari WebView, " +
                         "bukan string dataURL"
@@ -245,13 +255,13 @@ object RenderEngine {
                         ) {
                             throw RenderCancelledException()
                         }
-                        val end = minOf(offset + 200_000, total)
+                        val end = minOf(offset + 262_144, total)
                         val chunkJs =
                             "(function(){var r=window.__c2vCaptureResult;" +
                                 "return (typeof r==='string')" +
                                 "?r.substring($offset,$end)" +
                                 ":'ERR:hasil capture hilang';})()"
-                        val chunk = evalCaptureRetry(chunkJs)
+                        val chunk = evalCaptureRetry(engine, chunkJs, isCancelled)
                         if (chunk == null || chunk.length != end - offset) {
                             throw IllegalStateException(
                                 "chunk capture frame $frame offset " +
@@ -280,7 +290,8 @@ object RenderEngine {
                     }
                 )
             }
-            kotlinx.coroutines.delay(50)
+            // Poll 10ms (dulu 50ms), paritas iOS build 23.
+            kotlinx.coroutines.delay(10)
         }
     }
 
@@ -507,7 +518,7 @@ object RenderEngine {
             "code2video-${System.currentTimeMillis()}.mp4",
         )
         reportProgress(onProgress, 0f, initialStatus)
-        val engine = withContext(Dispatchers.Main) {
+        var engine = withContext(Dispatchers.Main) {
             WebEngine(context, hardwareLayer = mode != RenderMode.STANDARD)
                 .apply {
                     resize(width, height)
@@ -551,7 +562,8 @@ object RenderEngine {
             // berikutnya di main thread berjalan paralel dengan
             // decode+encode frame sebelumnya. Encode di satu thread
             // khusus supaya urutan frame ke MediaCodec terjaga;
-            // antrean maks 2 frame (backpressure, memori terbatas).
+            // antrean maks pipelineDepth frame (Hybrid 4, lain 2;
+            // backpressure, memori terbatas), paritas iOS.
             val encodeDispatcher = java.util.concurrent.Executors
                 .newSingleThreadExecutor()
                 .asCoroutineDispatcher()
@@ -565,7 +577,57 @@ object RenderEngine {
                     }
                     val dataUrl = withContext(Dispatchers.Main) {
                         if (projectCapture) {
-                            captureProjectFrame(engine, frame, isCancelled)
+                            // Pemulihan tuntas paritas iOS: retry
+                            // sabar di captureProjectFrame; tetap
+                            // "unsupported type" = muat ulang WebView
+                            // (bundle sama) + capture ulang frame
+                            // sama, maks 2x reload.
+                            var reloads = 0
+                            var captured: String? = null
+                            while (captured == null) {
+                                try {
+                                    captured = captureProjectFrame(
+                                        engine, frame, isCancelled)
+                                } catch (e: Exception) {
+                                    if (reloads >= 2 ||
+                                        !(e.message ?: "")
+                                            .contains("unsupported type") ||
+                                        isCancelled()
+                                    ) throw e
+                                    reloads += 1
+                                    reportProgress(
+                                        onProgress,
+                                        frame.toFloat() /
+                                            totalFrames.toFloat() *
+                                            progressScale,
+                                        "Memuat ulang mesin render… " +
+                                            "($reloads/2)",
+                                    )
+                                    engine.destroy()
+                                    engine = WebEngine(
+                                        context,
+                                        hardwareLayer =
+                                            mode != RenderMode.STANDARD,
+                                    ).apply {
+                                        resize(width, height)
+                                        this.assetFiles = assetFiles
+                                    }
+                                    engine.load(html)
+                                    waitReady(engine)
+                                    if (prepareJs != null) {
+                                        val result = engine.eval(prepareJs)
+                                            ?: throw IllegalStateException(
+                                                "config komposisi tidak terbaca")
+                                        if (result.startsWith("ERR:")) {
+                                            throw IllegalStateException(
+                                                ProjectImporter
+                                                    .stripErrPrefix(result))
+                                        }
+                                    }
+                                    onEngineReady?.invoke(engine)
+                                }
+                            }
+                            captured
                         } else {
                             engine.eval(captureJsForFrame(frame))
                         }
@@ -592,7 +654,7 @@ object RenderEngine {
                             bitmap.recycle()
                         }
                     })
-                    if (pending.size >= 2) {
+                    if (pending.size >= if (mode == RenderMode.HYBRID) 4 else 2) {
                         pending.removeFirst().await()
                     }
                     val now = System.currentTimeMillis()
@@ -907,7 +969,7 @@ object RenderEngine {
     }
 
     private const val DELAY_WAIT_TIMEOUT_MS = 30_000L
-    private const val CAPTURE_TIMEOUT_MS = 60_000L
+    private const val CAPTURE_TIMEOUT_MS = 150_000L
     private const val MAX_MIX_B64_CHARS = 64 * 1024 * 1024
     private const val MAX_FRAME_DATA_URL_CHARS = 32 * 1024 * 1024
     private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000

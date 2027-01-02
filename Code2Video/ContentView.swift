@@ -387,7 +387,7 @@ struct ContentView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
-                Text("0.1.8 (22)")
+                Text("0.1.8 (23)")
                     .font(.system(.caption2, design: .monospaced).weight(.medium))
                     .foregroundStyle(Theme.accent)
                     .padding(.horizontal, 8)
@@ -723,7 +723,10 @@ struct ContentView: View {
                     Button { startProjectRender() } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "play.fill").font(.footnote)
-                            Text(t("Render jadi video", "Render to video"))
+                            Text(projectEngine.resumeFrame > 0
+                                 ? t("Lanjutkan render (frame \(projectEngine.resumeFrame))",
+                                     "Resume render (frame \(projectEngine.resumeFrame))")
+                                 : t("Render jadi video", "Render to video"))
                         }
                         .primaryButton()
                     }

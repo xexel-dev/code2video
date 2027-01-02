@@ -5,6 +5,27 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Build 23 (version unchanged, shown as "0.1.8 (23)"): thorough
+  fix for `[poll capture frame 2958/2989] unsupported type` on
+  knalpot-brong — even the short poll-status eval is rejected by
+  WKWebView late in a long/hot render and 3 retries were not
+  enough. Capture evals (start/poll/chunk) now retry up to 10
+  attempts with 0.5–5s backoff (~30s, "unsupported type" only);
+  if that still fails the render webview is reloaded with the
+  same bundle and the same deterministic frame recaptured (max
+  2 reloads). iOS renders now checkpoint to disk in 150-frame
+  MP4 segments keyed by project+config identity: a failed or
+  cancelled render resumes from the last completed segment (the
+  render button becomes "Lanjutkan render (frame N)"), segments
+  are concatenated passthrough before the usual audio mux, and
+  the checkpoint is cleared only after the joined file exists.
+  Android `RenderEngine` parity for patient retry + webview
+  reload. Speed: capture poll 50ms -> 10ms, dataURL chunk
+  200k -> 256k chars, conversion pipeline deepened with
+  backpressure (Hybrid 4 frames in flight, other modes 2;
+  Android encode queue likewise) so capture overlaps
+  conversion/append instead of waiting on it. JPEG quality
+  unchanged (0.85).
 - Build 22 (version unchanged, shown as "0.1.8 (22)"): fix
   `[poll capture frame 2484] JavaScript execution returned a
   result of an unsupported type` on knalpot-brong — build 21
