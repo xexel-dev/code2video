@@ -387,7 +387,7 @@ struct ContentView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
-                Text("0.1.8 beta")
+                Text("0.1.8 (20)")
                     .font(.system(.caption2, design: .monospaced).weight(.medium))
                     .foregroundStyle(Theme.accent)
                     .padding(.horizontal, 8)
@@ -1592,7 +1592,7 @@ struct PreviewWebView: UIViewRepresentable {
             Task { @MainActor in
                 _ = try? await c2vEvaluateJS(
                     webView, "(window.__c2vPaused=\(paused ? "true" : "false"),'OK')",
-                    timeout: 5, label: "jeda preview kode")
+                    timeout: 5, label: "code-pause")
             }
         }
         if context.coordinator.lastToken != token {
@@ -1661,7 +1661,7 @@ struct PreviewWebView: UIViewRepresentable {
                 Task { @MainActor in
                     _ = try? await c2vEvaluateJS(
                         webView, "(window.__c2vPaused=true,'OK')",
-                        timeout: 5, label: "jeda preview kode")
+                        timeout: 5, label: "code-pause")
                 }
             }
         }

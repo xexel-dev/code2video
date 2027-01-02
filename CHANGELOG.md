@@ -5,6 +5,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Build 20 (version unchanged, shown as "0.1.8 (20)" in the UI
+  header): every native JS eval carries a label
+  (config/preview/capture-start/poll/waitReady/mix/code-pause) and
+  any native JS error now reports `[label · 0.1.8 (20)]` plus the
+  original message, so a failure on device names the exact eval
+  site and proves which build is installed.
 - Build 19 (version unchanged): the last two direct
   `evaluateJavaScript` calls (code-preview pause) now go through
   `c2vEvaluateJS` too — grep shows zero direct evals outside the

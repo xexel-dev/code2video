@@ -101,14 +101,14 @@ private func c2vWatchdog<T>(_ once: OnceResumer<T>, timeout: TimeInterval,
 /// NaN/Infinity juga ditolak jembatan WKWebView, jadi ERR: jelas.
 /// SATU-SATUNYA jalur evaluateJavaScript app adalah c2vEvaluateJS
 /// di bawah (grep harus nol eval langsung di file lain).
-func c2vWrappedEvalJS(_ js: String) -> String {
+func c2vWrappedEvalJS(_ js: String, label: String) -> String {
     "(function(){var __v=(\(js));"
         + "if(__v===undefined)return null;"
         + "if(typeof __v==='number'&&!isFinite(__v))"
-        + "return 'ERR:js:hasil eval angka tak hingga (NaN/Infinity)';"
+        + "return 'ERR:js:[\(label) · 0.1.8 (20)] hasil eval angka tak hingga (NaN/Infinity)';"
         + "return (typeof __v==='string'||typeof __v==='number'"
         + "||typeof __v==='boolean'||__v===null)?__v"
-        + ":'ERR:js:hasil eval mengembalikan '+typeof __v"
+        + ":'ERR:js:[\(label) · 0.1.8 (20)] hasil eval mengembalikan '+typeof __v"
         + "+' bukan string/number (Promise/objek tidak bisa diterima WKWebView)';})()"
 }
 
@@ -117,14 +117,18 @@ func c2vEvaluateJS(_ wv: WKWebView, _ js: String, timeout: TimeInterval,
                    label: String,
                    abort: @escaping @MainActor () -> Error? = { nil }) async throws -> Any? {
     if let error = abort() { throw error }
-    let wrapped = c2vWrappedEvalJS(js)
+    let wrapped = c2vWrappedEvalJS(js, label: label)
     return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
         let once = OnceResumer(cont)
         Task { @MainActor in
             do {
                 once.resume(returning: try await wv.evaluateJavaScript(wrapped))
             } catch {
-                once.resume(throwing: error)
+                let ns = error as NSError
+                let msg = (ns.userInfo["WKJavaScriptExceptionMessage"] as? String)
+                    ?? error.localizedDescription
+                once.resume(throwing: RenderError.jsError(
+                    "[\(label) · 0.1.8 (20)] \(msg)"))
             }
         }
         c2vWatchdog(once, timeout: timeout,
@@ -636,7 +640,7 @@ final class RenderEngine: ObservableObject {
                 let result: Any?
                 do {
                     result = try await c2vEvaluateJS(
-                        wv, js, timeout: 30, label: "capture frame \(i)", abort: abort)
+                        wv, js, timeout: 30, label: "capture-start frame \(i)", abort: abort)
                 } catch let error as RenderError {
                     throw error
                 } catch {

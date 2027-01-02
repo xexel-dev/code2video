@@ -201,7 +201,7 @@ final class ProjectEngine: ObservableObject {
                 onTerminate: { [weak self] in self?.previewProcessTerminated = true })
             try await waitReady(wv)
             let js = String(cString: c2v_project_config_js())
-            let result = try await evaluate(wv, js, timeout: 15, label: "baca config komposisi")
+            let result = try await evaluate(wv, js, timeout: 15, label: "config")
             guard let text = result as? String else {
                 throw RenderError.jsError("config komposisi tidak terbaca")
             }
@@ -325,7 +325,7 @@ final class ProjectEngine: ObservableObject {
                 result = try await c2vEvaluateJS(
                     wv,
                     "(typeof window.__pendingDelayCount==='function')?window.__pendingDelayCount():0",
-                    timeout: 5, label: "cek delayRender preview frame \(frame)",
+                    timeout: 5, label: "poll delayRender preview frame \(frame)",
                     abort: { [weak self] in
                         (self?.previewProcessTerminated ?? false)
                             ? RenderError.jsError("proses web WKWebView berhenti (memori penuh?)")
@@ -375,7 +375,7 @@ final class ProjectEngine: ObservableObject {
         }catch(e){return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()
         """
         let started = try await evaluate(
-            wv, startJS, timeout: 30, label: "capture frame \(frame)")
+            wv, startJS, timeout: 30, label: "capture-start frame \(frame)")
         guard let startText = started as? String else {
             throw RenderError.jsError(
                 "capture frame \(frame) mengembalikan \(started == nil ? "nil" : String(describing: type(of: started!))) dari WKWebView, bukan string")
@@ -397,7 +397,7 @@ final class ProjectEngine: ObservableObject {
         while true {
             if let error = abortError() { throw error }
             let result = try await evaluate(
-                wv, pollJS, timeout: 5, label: "tunggu capture frame \(frame)")
+                wv, pollJS, timeout: 5, label: "poll capture frame \(frame)")
             guard let text = result as? String else {
                 throw RenderError.jsError(
                     "capture frame \(frame) mengembalikan \(result == nil ? "nil" : String(describing: type(of: result!))) dari WKWebView, bukan string dataURL")
@@ -505,7 +505,7 @@ final class ProjectEngine: ObservableObject {
             onTerminate: { [weak self] in self?.renderProcessTerminated = true })
         try await waitReady(wv)
         _ = try await evaluate(wv, String(cString: c2v_project_config_js()),
-                               timeout: 15, label: "baca config komposisi")
+                               timeout: 15, label: "config")
         await fetchMixIfNeeded(wv)
         let renderProject = self.project ?? project
 
@@ -812,7 +812,7 @@ final class ProjectEngine: ObservableObject {
             let result = try await evaluate(
                 wv,
                 "(window.__bundleError?('ERR:'+window.__bundleError):(window.__c2vReady===false?'WAIT':(typeof window.__getConfig!=='function'?'ERR:bundle gagal dimuat: __getConfig tidak terdaftar dan tidak ada error JS tertangkap (kemungkinan syntax error di bundle/vendor)':'OK')))",
-                timeout: 5, label: "cek kesiapan mesin")
+                timeout: 5, label: "waitReady")
             if let text = result as? String {
                 if text == "OK" { return }
                 if text.hasPrefix("ERR:") {
@@ -840,7 +840,7 @@ final class ProjectEngine: ObservableObject {
         defer { mixFetchInFlight = false }
         guard let lenResult = try? await evaluate(
                 wv, "(window.__mixWavB64||(window.__makeMix&&window.__makeMix()),window.__mixWavB64?window.__mixWavB64.length:0)",
-                timeout: 15, label: "ambil mix audio"),
+                timeout: 15, label: "mix"),
               let total = (lenResult as? NSNumber)?.intValue else { return }
         if total == 0 {
             // Memang tidak ada mix: tandai supaya tidak dicek terus.
@@ -858,7 +858,7 @@ final class ProjectEngine: ObservableObject {
             if abortError() != nil { return }
             guard let chunk = try? await evaluate(
                     wv, "window.__mixWavB64.substr(\(offset),262144)",
-                    timeout: 15, label: "ambil mix audio"),
+                    timeout: 15, label: "mix"),
                   let text = chunk as? String, !text.isEmpty else { return }
             b64 += text
             offset += text.count
@@ -866,7 +866,7 @@ final class ProjectEngine: ObservableObject {
         // String mix di halaman dilepas: puluhan MB untuk durasi
         // panjang, tidak dibutuhkan lagi setelah diambil.
         _ = try? await evaluate(wv, "window.__mixWavB64=null",
-                                timeout: 5, label: "bersihkan mix audio")
+                                timeout: 5, label: "mix-cleanup")
         guard let wav = Data(base64Encoded: b64), wav.count > 44 else { return }
         let tmp = c2vTmpURL(stem: "mix", ext: "wav")
         guard (try? wav.write(to: tmp)) != nil else { return }
