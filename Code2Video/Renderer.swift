@@ -91,16 +91,28 @@ private func c2vWatchdog<T>(_ once: OnceResumer<T>, timeout: TimeInterval,
 
 /// evaluateJavaScript dengan timeout + batal. `abort` mengembalikan
 /// error yang harus dilempar (batal / proses web mati), nil = lanjut.
+///
+/// Hasil script DIPAKSA string/number/boolean/null di JS sebelum
+/// kembali ke Swift: WKWebView menolak hasil Promise/objek/fungsi
+/// dengan "JavaScript execution returned a result of an unsupported
+/// type" (vario-cinematic, 2 Jan 2027). Semua script eval app
+/// adalah ekspresi; nilai lain jadi string "ERR:js:..." jelas.
 @MainActor
 func c2vEvaluateJS(_ wv: WKWebView, _ js: String, timeout: TimeInterval,
                    label: String,
                    abort: @escaping @MainActor () -> Error? = { nil }) async throws -> Any? {
     if let error = abort() { throw error }
+    let wrapped = "(function(){var __v=(\(js));"
+        + "if(__v===undefined)return null;"
+        + "return (typeof __v==='string'||typeof __v==='number'"
+        + "||typeof __v==='boolean'||__v===null)?__v"
+        + ":'ERR:js:hasil eval mengembalikan '+typeof __v"
+        + "+' bukan string/number (Promise/objek tidak bisa diterima WKWebView)';})()"
     return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
         let once = OnceResumer(cont)
         Task { @MainActor in
             do {
-                once.resume(returning: try await wv.evaluateJavaScript(js))
+                once.resume(returning: try await wv.evaluateJavaScript(wrapped))
             } catch {
                 once.resume(throwing: error)
             }

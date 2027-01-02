@@ -274,17 +274,24 @@ pub extern "C" fn c2v_project_config_js() -> *const c_char {
     store(&PROJECT_JS, "(function(){try{\
         if(window.__bundleError)return 'ERR:js:'+window.__bundleError;\
         if(typeof window.__getConfig!=='function')return 'ERR:js:bundle gagal dimuat: __getConfig tidak terdaftar dan tidak ada error JS tertangkap (kemungkinan syntax error di bundle/vendor)';\
-        return window.__getConfig();\
+        var __v=window.__getConfig();\
+        return (typeof __v==='string')?__v:'ERR:js:__getConfig mengembalikan '+(__v===null?'null':typeof __v)+' bukan string JSON (Promise/objek tidak bisa diterima WKWebView)';\
         }catch(e){return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}})()".into())
 }
 
 /// JS capture satu frame proyek: dataURL JPEG (composite) atau "ERR:...".
+/// Hasil SELALU string: __capture yang mengembalikan Promise/objek
+/// (delayRender pending di bundle lama, override proyek) diubah jadi
+/// ERR: jelas di sini, karena WKWebView evaluateJavaScript menolak
+/// tipe itu ("result of an unsupported type"). Jalur render native
+/// menunggu delayRender lewat __captureAsync + poll, bukan JS ini.
 #[no_mangle]
 pub extern "C" fn c2v_project_capture_js(frame: c_uint) -> *const c_char {
     store(&PROJECT_JS, format!("(function(){{try{{\
         if(window.__bundleError)return 'ERR:js:'+window.__bundleError;\
         if(typeof window.__capture!=='function')return 'ERR:js:bundle gagal dimuat: __capture tidak terdaftar (kemungkinan syntax error di bundle/vendor)';\
-        return window.__capture({frame});\
+        var __v=window.__capture({frame});\
+        return (typeof __v==='string')?__v:'ERR:js:__capture mengembalikan '+(__v===null?'null':typeof __v)+' bukan string dataURL (Promise/objek tidak bisa diterima WKWebView; delayRender pending?)';\
         }}catch(e){{return 'ERR:js:'+(window.__errText?window.__errText(e):String(e&&e.stack||e));}}}})()"))
 }
 
@@ -386,9 +393,14 @@ mod tests {
         let cfg = unsafe { cstr(c2v_project_config_js()) };
         assert!(cfg.contains("window.__bundleError"), "{cfg}");
         assert!(cfg.contains("typeof window.__getConfig!=='function'"), "{cfg}");
+        // Hasil eval native wajib string: Promise/objek dari
+        // __getConfig/__capture diubah jadi ERR: di JS-nya sendiri,
+        // WKWebView menolak tipe itu ("unsupported type").
+        assert!(cfg.contains("typeof __v==='string'"), "{cfg}");
         let cap = unsafe { cstr(c2v_project_capture_js(7)) };
         assert!(cap.contains("typeof window.__capture!=='function'"), "{cap}");
         assert!(cap.contains("window.__capture(7)"), "{cap}");
+        assert!(cap.contains("typeof __v==='string'"), "{cap}");
         let prev = unsafe { cstr(c2v_project_preview_js(3)) };
         assert!(prev.contains("typeof window.__setFrame!=='function'"), "{prev}");
     }

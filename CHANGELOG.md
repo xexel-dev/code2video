@@ -5,6 +5,15 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Fix "JavaScript execution returned a result of an unsupported
+  type" (vario-cinematic): WKWebView `evaluateJavaScript` rejects
+  Promise/object results. `__capture` now always returns a string
+  (a clear `ERR:delayRender masih pending` while handles are
+  pending; waiting moved into `__captureAsync`, which recaptures
+  after `continueRender`). The Rust config/capture JS coerces any
+  non-string result to a clear `ERR:`, and every native eval
+  (iOS `c2vEvaluateJS`, Android `WebEngine.eval`) wraps its script
+  so the completion value is forced to string/number/boolean/null.
 - Fix motor-bengkel SyntaxError "Unexpected token ')'": generic
   call type arguments containing a function type
   (`useState<null | ((t: number) => void)>(null)`) are now stripped

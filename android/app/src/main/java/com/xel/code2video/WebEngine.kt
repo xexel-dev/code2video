@@ -199,6 +199,16 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
     suspend fun eval(js: String): String? {
         checkMainThread("eval")
         check(!destroyed) { goneMessage() }
+        // Hasil dipaksa string/number/boolean/null di JS: Promise/
+        // objek dari script (mis. __capture delayRender pending)
+        // jadi "ERR:js:..." jelas, bukan null misterius dari
+        // evaluateJavascript. Cerminan c2vEvaluateJS iOS.
+        val wrapped = "(function(){var __v=($js);" +
+            "if(__v===undefined)return null;" +
+            "return (typeof __v==='string'||typeof __v==='number'" +
+            "||typeof __v==='boolean'||__v===null)?__v" +
+            ":'ERR:js:hasil eval mengembalikan '+typeof __v" +
+            "+' bukan string/number (Promise/objek tidak bisa diterima WebView)';})()"
         val raw: String? = try {
             withTimeout(EVAL_TIMEOUT_MS) {
                 suspendCancellableCoroutine<String?> { cont ->
@@ -207,7 +217,7 @@ class WebEngine(context: Context, hardwareLayer: Boolean = true) {
                     }
                     pendingFailures += fail
                     cont.invokeOnCancellation { pendingFailures -= fail }
-                    webView.evaluateJavascript(js) { result ->
+                    webView.evaluateJavascript(wrapped) { result ->
                         pendingFailures -= fail
                         if (cont.isActive) cont.resume(result)
                     }

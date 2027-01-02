@@ -1190,31 +1190,43 @@ function __captureNow(f){
   if(!url||url.length<100)return 'ERR:capture-kosong:'+String(url).slice(0,40);
   return url;}
 window.__capture=function(f){
+  // SELALU string: WKWebView evaluateJavaScript menolak hasil
+  // Promise/objek ("result of an unsupported type"). Menunggu
+  // delayRender adalah tugas __captureAsync di bawah; capture
+  // sinkron yang masih pending mengembalikan ERR: jelas.
   try{
     var first=__captureNow(f);
     if(__delayPending().length===0)return first;
-    // Ada delayRender pending (font/gambar/siapkan async): tunggu
-    // sampai continueRender, lalu render ulang frame yang sama.
-    // Mengembalikan Promise HANYA dalam kasus ini; capture biasa
-    // tetap string sinkron seperti kontrak native sekarang.
-    return new Promise(function(resolve){
-      var t0=Date.now();
-      (function poll(){
-        try{
-          if(__delayPending().length===0){resolve(__captureNow(f));return;}
-          if(Date.now()-t0>25000){
-            var labels=__delayPending().map(function(id){
-              return window.__delayHandles[id].label||id;}).join(', ');
-            resolve('ERR:delayRender tidak selesai dalam 25 detik (handle: '+labels+'); continueRender tidak dipanggil');
-            return;}
-          setTimeout(poll,16);
-        }catch(e){resolve('ERR:js:'+__errText(e));}
-      })();
-    });
+    var labels=__delayPending().map(function(id){
+      return window.__delayHandles[id].label||id;}).join(', ');
+    return 'ERR:delayRender masih pending (handle: '+labels+'); pakai __captureAsync untuk menunggu continueRender';
   }catch(e){return 'ERR:js:'+__errText(e);}
 };
-// Alias async eksplisit untuk native yang bisa menunggu Promise.
-window.__captureAsync=function(f){return Promise.resolve(window.__capture(f));};
+// Capture async untuk native yang bisa menunggu: capture, bila ada
+// delayRender pending (font/gambar/siapkan async) tunggu sampai
+// continueRender lalu render ulang frame yang sama. Hasil Promise
+// selalu resolve string dataURL/ERR:, tidak pernah reject/objek.
+window.__captureAsync=function(f){
+  return new Promise(function(resolve){
+    var t0=Date.now();
+    (function attempt(){
+      try{
+        var first=__captureNow(f);
+        if(__delayPending().length===0){resolve(first);return;}
+        if(Date.now()-t0>25000){
+          var labels=__delayPending().map(function(id){
+            return window.__delayHandles[id].label||id;}).join(', ');
+          resolve('ERR:delayRender tidak selesai dalam 25 detik (handle: '+labels+'); continueRender tidak dipanggil');
+          return;}
+        (function poll(){
+          if(__delayPending().length===0){attempt();return;}
+          if(Date.now()-t0>25000){attempt();return;}
+          setTimeout(poll,16);
+        })();
+      }catch(e){resolve('ERR:js:'+__errText(e));}
+    })();
+  });
+};
 "#;
 
 // ---------------------------------------------------------------------
@@ -6381,6 +6393,7 @@ mod tests {
         for needle in ["__delayHandles", "delayRender:__delayRender",
                        "continueRender:__continueRender",
                        "__delayPending().length===0)return first",
+                       "ERR:delayRender masih pending",
                        "delayRender tidak selesai dalam 25 detik",
                        "!window.__rendering)__queueRerender"] {
             assert!(js.contains(needle), "{needle}: {js}");
