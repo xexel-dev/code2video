@@ -5,6 +5,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Build 19 (version unchanged): the last two direct
+  `evaluateJavaScript` calls (code-preview pause) now go through
+  `c2vEvaluateJS` too — grep shows zero direct evals outside the
+  wrapper — and NaN/Infinity results coerce to a clear `ERR:`.
+  The build number bump makes sideload actually replace the
+  previous same-version IPA.
 - Fix "JavaScript execution returned a result of an unsupported
   type" (vario-cinematic): WKWebView `evaluateJavaScript` rejects
   Promise/object results. `__capture` now always returns a string

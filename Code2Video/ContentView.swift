@@ -1589,8 +1589,11 @@ struct PreviewWebView: UIViewRepresentable {
         context.coordinator.onFrame = onFrame
         if context.coordinator.lastPaused != paused {
             context.coordinator.lastPaused = paused
-            webView.evaluateJavaScript(
-                "(window.__c2vPaused=\(paused ? "true" : "false"),'OK')")
+            Task { @MainActor in
+                _ = try? await c2vEvaluateJS(
+                    webView, "(window.__c2vPaused=\(paused ? "true" : "false"),'OK')",
+                    timeout: 5, label: "jeda preview kode")
+            }
         }
         if context.coordinator.lastToken != token {
             context.coordinator.lastToken = token
@@ -1655,7 +1658,11 @@ struct PreviewWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             terminateReloads = 0
             if lastPaused {
-                webView.evaluateJavaScript("(window.__c2vPaused=true,'OK')")
+                Task { @MainActor in
+                    _ = try? await c2vEvaluateJS(
+                        webView, "(window.__c2vPaused=true,'OK')",
+                        timeout: 5, label: "jeda preview kode")
+                }
             }
         }
 

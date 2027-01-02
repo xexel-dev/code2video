@@ -97,17 +97,27 @@ private func c2vWatchdog<T>(_ once: OnceResumer<T>, timeout: TimeInterval,
 /// dengan "JavaScript execution returned a result of an unsupported
 /// type" (vario-cinematic, 2 Jan 2027). Semua script eval app
 /// adalah ekspresi; nilai lain jadi string "ERR:js:..." jelas.
+/// Bungkus script eval: hasil dipaksa string/number/boolean/null.
+/// NaN/Infinity juga ditolak jembatan WKWebView, jadi ERR: jelas.
+/// SATU-SATUNYA jalur evaluateJavaScript app adalah c2vEvaluateJS
+/// di bawah (grep harus nol eval langsung di file lain).
+func c2vWrappedEvalJS(_ js: String) -> String {
+    "(function(){var __v=(\(js));"
+        + "if(__v===undefined)return null;"
+        + "if(typeof __v==='number'&&!isFinite(__v))"
+        + "return 'ERR:js:hasil eval angka tak hingga (NaN/Infinity)';"
+        + "return (typeof __v==='string'||typeof __v==='number'"
+        + "||typeof __v==='boolean'||__v===null)?__v"
+        + ":'ERR:js:hasil eval mengembalikan '+typeof __v"
+        + "+' bukan string/number (Promise/objek tidak bisa diterima WKWebView)';})()"
+}
+
 @MainActor
 func c2vEvaluateJS(_ wv: WKWebView, _ js: String, timeout: TimeInterval,
                    label: String,
                    abort: @escaping @MainActor () -> Error? = { nil }) async throws -> Any? {
     if let error = abort() { throw error }
-    let wrapped = "(function(){var __v=(\(js));"
-        + "if(__v===undefined)return null;"
-        + "return (typeof __v==='string'||typeof __v==='number'"
-        + "||typeof __v==='boolean'||__v===null)?__v"
-        + ":'ERR:js:hasil eval mengembalikan '+typeof __v"
-        + "+' bukan string/number (Promise/objek tidak bisa diterima WKWebView)';})()"
+    let wrapped = c2vWrappedEvalJS(js)
     return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any?, Error>) in
         let once = OnceResumer(cont)
         Task { @MainActor in
