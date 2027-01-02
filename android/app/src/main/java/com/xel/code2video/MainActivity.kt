@@ -645,7 +645,7 @@ private fun App() {
                 }
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        "0.1.8 (21)", color = Amber, fontFamily = FontFamily.Monospace,
+                        "0.1.8 (22)", color = Amber, fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                         modifier = Modifier.clip(CircleShape).background(Amber.copy(alpha = 0.28f))
                             .border(1.dp, Amber.copy(alpha = 0.55f), CircleShape)
@@ -876,7 +876,7 @@ private fun App() {
                 }
             }
             Text(
-                "Code2Video 0.1.8 (21) · by @xexvyl", color = Muted, fontSize = 12.sp,
+                "Code2Video 0.1.8 (22) · by @xexvyl", color = Muted, fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
             )
         }

@@ -170,6 +170,29 @@ final class ProjectEngine: ObservableObject {
         }
     }
 
+    /// Eval poll/chunk capture: kegagalan "unsupported type" dari
+    /// WKWebView dicoba ulang eval yang sama maks 3x jeda
+    /// 0,5/1 dtk (hasil capture tetap tersimpan di JS, jadi retry
+    /// tidak menggambar ulang frame). Error lain tidak di-retry.
+    private func evaluateCaptureRetry(_ wv: WKWebView, _ js: String,
+                                      timeout: TimeInterval,
+                                      label: String) async throws -> Any? {
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                return try await evaluate(wv, js, timeout: timeout,
+                                          label: label)
+            } catch let error as RenderError {
+                let text = error.errorDescription ?? ""
+                guard text.contains("unsupported type"), attempt < 3,
+                      abortError() == nil else { throw error }
+                try? await Task.sleep(
+                    nanoseconds: UInt64(attempt) * 500_000_000)
+            }
+        }
+    }
+
     /// Muat bundle ke WebView dan baca config komposisi.
     func load(project: ImportedProject) async throws -> ProjectConfig {
         // Guard load/render ganda: tidak menimpa webview, delegate,
@@ -417,9 +440,14 @@ final class ProjectEngine: ObservableObject {
             throw RenderError.jsError(
                 "capture frame \(frame) mengembalikan '\(String(startText.prefix(60)))', bukan WAIT/ERR:")
         }
+        // Poll hanya status pendek WAIT:n / DONE:panjang; dataURL
+        // raksasa diambil per chunk <=200k char. Mengembalikan
+        // dataURL utuh sekali eval ditolak WKWebView sebagai
+        // "unsupported type" di poll frame 2484 knalpot-brong
+        // (build 21, sesudah capture-start diperbaiki).
         let pollJS = """
         (function(){var r=window.__c2vCaptureResult;
-        if(typeof r==='string')return r;
+        if(typeof r==='string')return 'DONE:'+r.length;
         var n=(typeof window.__pendingDelayCount==='function')
           ?window.__pendingDelayCount():0;
         return 'WAIT:'+n;})()
@@ -428,7 +456,7 @@ final class ProjectEngine: ObservableObject {
         var lastPending = 0
         while true {
             if let error = abortError() { throw error }
-            let result = try await evaluate(
+            let result = try await evaluateCaptureRetry(
                 wv, pollJS, timeout: 5, label: "poll capture frame \(frame)")
             guard let text = result as? String else {
                 throw RenderError.jsError(
@@ -438,8 +466,32 @@ final class ProjectEngine: ObservableObject {
                 lastPending = Int(text.dropFirst(5)) ?? 0
             } else if text == "WAIT" {
                 // Poll lama tanpa hitungan; tetap tunggu.
+            } else if text.hasPrefix("DONE:"),
+                      let total = Int(text.dropFirst(5)), total >= 0 {
+                var assembled = ""
+                assembled.reserveCapacity(total)
+                var offset = 0
+                while offset < total {
+                    if let error = abortError() { throw error }
+                    let end = min(offset + 200_000, total)
+                    let chunkJS = "(function(){var r=window.__c2vCaptureResult;"
+                        + "return (typeof r==='string')"
+                        + "?r.substring(\(offset),\(end)):'ERR:hasil capture hilang';})()"
+                    let chunkResult = try await evaluateCaptureRetry(
+                        wv, chunkJS, timeout: 5,
+                        label: "poll-chunk frame \(frame) offset \(offset)")
+                    guard let chunk = chunkResult as? String,
+                          chunk.count == end - offset else {
+                        throw RenderError.jsError(
+                            "chunk capture frame \(frame) offset \(offset) tidak utuh dari WKWebView")
+                    }
+                    assembled += chunk
+                    offset = end
+                }
+                return assembled
             } else {
-                return text
+                throw RenderError.jsError(
+                    "poll capture frame \(frame) mengembalikan '\(String(text.prefix(60)))', bukan WAIT/DONE")
             }
             if Date() > deadline {
                 throw RenderError.jsError(

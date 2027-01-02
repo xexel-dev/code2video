@@ -5,6 +5,19 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.8 beta] — 2026-12-27
 
+- Build 22 (version unchanged, shown as "0.1.8 (22)"): fix
+  `[poll capture frame 2484] JavaScript execution returned a
+  result of an unsupported type` on knalpot-brong — build 21
+  moved the heavy capture work out of the capture-start eval,
+  but the poll eval still returned the whole frame dataURL
+  (~350–450k chars) in one `evaluateJavaScript`, and WKWebView
+  rejected it mid-render. Poll now returns only a short status
+  (`WAIT:n` / `DONE:length`); the dataURL is fetched in chunks
+  of at most 200k chars per eval (`poll-chunk` label), assembled
+  and length-checked natively. A poll/chunk eval that still
+  fails with "unsupported type" is retried up to 3 attempts
+  (the captured result stays in JS, so no frame is redrawn).
+  Android `RenderEngine` parity.
 - Build 21 (version unchanged, shown as "0.1.8 (21)"): fix
   `[capture-start frame 2058] JavaScript execution returned a
   result of an unsupported type` on knalpot-brong — the labelled

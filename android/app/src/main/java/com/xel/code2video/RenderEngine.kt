@@ -190,8 +190,29 @@ object RenderEngine {
                     "bukan WAIT/ERR:"
             )
         }
+        // Poll hanya status pendek WAIT:n / DONE:panjang; dataURL
+        // raksasa diambil per chunk <=200k char (paritas iOS:
+        // dataURL utuh sekali eval ditolak WKWebView sebagai
+        // "unsupported type" di poll frame 2484 knalpot-brong).
+        // Eval poll/chunk yang kena unsupported dicoba ulang
+        // maks 3x jeda 0,5/1 dtk; hasil tetap tersimpan di JS.
+        suspend fun evalCaptureRetry(js: String): String? {
+            var attempt = 0
+            while (true) {
+                attempt += 1
+                try {
+                    return engine.eval(js)
+                } catch (e: Exception) {
+                    if (attempt >= 3 ||
+                        !(e.message ?: "").contains("unsupported type") ||
+                        isCancelled()
+                    ) throw e
+                    kotlinx.coroutines.delay(attempt * 500L)
+                }
+            }
+        }
         val pollJs = "(function(){var r=window.__c2vCaptureResult;" +
-            "if(typeof r==='string')return r;" +
+            "if(typeof r==='string')return 'DONE:'+r.length;" +
             "var n=(typeof window.__pendingDelayCount==='function')" +
             "?window.__pendingDelayCount():0;" +
             "return 'WAIT:'+n;})()"
@@ -201,7 +222,7 @@ object RenderEngine {
             if (isCancelled() || !currentCoroutineContext().isActive) {
                 throw RenderCancelledException()
             }
-            val text = engine.eval(pollJs)
+            val text = evalCaptureRetry(pollJs)
                 ?: throw IllegalStateException(
                     "capture frame $frame mengembalikan null dari WebView, " +
                         "bukan string dataURL"
@@ -210,7 +231,42 @@ object RenderEngine {
                 text.startsWith("WAIT:") ->
                     lastPending = text.substring(5).toIntOrNull() ?: 0
                 text == "WAIT" -> Unit // poll lama tanpa hitungan; tetap tunggu
-                else -> return text
+                text.startsWith("DONE:") -> {
+                    val total = text.substring(5).toIntOrNull()
+                        ?: throw IllegalStateException(
+                            "poll capture frame $frame mengembalikan " +
+                                "'${text.take(60)}', bukan DONE:panjang"
+                        )
+                    val assembled = StringBuilder(total)
+                    var offset = 0
+                    while (offset < total) {
+                        if (isCancelled() ||
+                            !currentCoroutineContext().isActive
+                        ) {
+                            throw RenderCancelledException()
+                        }
+                        val end = minOf(offset + 200_000, total)
+                        val chunkJs =
+                            "(function(){var r=window.__c2vCaptureResult;" +
+                                "return (typeof r==='string')" +
+                                "?r.substring($offset,$end)" +
+                                ":'ERR:hasil capture hilang';})()"
+                        val chunk = evalCaptureRetry(chunkJs)
+                        if (chunk == null || chunk.length != end - offset) {
+                            throw IllegalStateException(
+                                "chunk capture frame $frame offset " +
+                                    "$offset tidak utuh dari WebView"
+                            )
+                        }
+                        assembled.append(chunk)
+                        offset = end
+                    }
+                    return assembled.toString()
+                }
+                else -> throw IllegalStateException(
+                    "poll capture frame $frame mengembalikan " +
+                        "'${text.take(60)}', bukan WAIT/DONE"
+                )
             }
             if (System.currentTimeMillis() > deadline) {
                 throw IllegalStateException(
